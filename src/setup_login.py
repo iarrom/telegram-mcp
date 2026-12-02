@@ -17,10 +17,20 @@ logger = logging.getLogger(__name__)
 
 def qr_svg(url: str) -> str:
     """Build a QR image locally. The login URL never goes to a third party."""
-    svg = segno.make(url, error="m").svg_inline(scale=6, dark="#111111", light="#ffffff")
+    svg = segno.make(url, error="m").svg_inline(scale=4, border=4, dark="#000000", light="#ffffff")
     if svg.startswith("<?xml"):
         svg = svg.split("?>", 1)[1]
-    return svg.strip()
+    svg = svg.strip()
+    # A viewBox lets the page scale the whole code. Fixed pixel width gets clipped.
+    if "viewBox" not in svg and 'width="' in svg and 'height="' in svg:
+        width = svg.split('width="', 1)[1].split('"', 1)[0]
+        height = svg.split('height="', 1)[1].split('"', 1)[0]
+        svg = svg.replace(
+            f'width="{width}" height="{height}"',
+            f'viewBox="0 0 {width} {height}" width="100%" height="100%"',
+            1,
+        )
+    return svg
 
 
 class SetupLogin:

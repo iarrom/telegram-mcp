@@ -220,7 +220,7 @@ export function SetupPanel() {
 
   return (
     <main className="flex min-h-svh items-center justify-center bg-background p-6">
-      <Card className="w-full max-w-md">
+      <Card className="w-full max-w-md overflow-visible">
         <CardHeader>
           <CardTitle>Подключить Telegram</CardTitle>
           <CardDescription>
@@ -465,10 +465,10 @@ function SignedIn({
   if (state === "pending") {
     return (
       <div className="flex flex-col gap-4" aria-live="polite">
-        <div className="mx-auto w-56 rounded-xl bg-white p-3">
+        <div className="w-full rounded-lg bg-white p-5">
           {status?.qr_svg ? (
             <div
-              className="[&_svg]:h-auto [&_svg]:w-full"
+              className="[&_svg]:block [&_svg]:h-auto [&_svg]:w-full"
               dangerouslySetInnerHTML={{ __html: status.qr_svg }}
             />
           ) : (

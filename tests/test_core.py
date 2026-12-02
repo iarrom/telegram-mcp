@@ -165,6 +165,7 @@ class QrTests(unittest.TestCase):
     def test_qr_is_a_local_svg(self) -> None:
         svg = qr_svg("tg://login?token=abc")
         self.assertTrue(svg.startswith("<svg"))
+        self.assertIn("viewBox=", svg)
         self.assertNotIn("<script", svg.lower())
 
 
