@@ -33,6 +33,7 @@ export function SetupPanel() {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState("")
   const [confirmReset, setConfirmReset] = useState(false)
+  const [confirmForget, setConfirmForget] = useState(false)
   const [copied, setCopied] = useState(false)
   const [keyCopied, setKeyCopied] = useState(false)
 
@@ -158,6 +159,37 @@ export function SetupPanel() {
     }
   }
 
+  async function forgetKey() {
+    setBusy(true)
+    setMessage("")
+    try {
+      const response = await fetch("/api/setup/key/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: true }),
+        cache: "no-store",
+      })
+      const body = (await response.json()) as { detail?: string }
+      if (!response.ok) {
+        setConfirmForget(false)
+        setMessage(body.detail || "Не получилось сбросить ключ.")
+        return
+      }
+      sessionStorage.removeItem(TOKEN_KEY)
+      setToken("")
+      setFreshKey("")
+      setStatus(null)
+      setPassword("")
+      setConfirmReset(false)
+      setConfirmForget(false)
+      setMode("create")
+    } catch {
+      setMessage("Сервер не отвечает.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function resetLogin() {
     setBusy(true)
     setConfirmReset(false)
@@ -236,9 +268,18 @@ export function SetupPanel() {
             </div>
           ) : null}
           {mode === "paste" ? (
-            <KeyForm token={token} setToken={setToken} busy={busy} message={message} onSubmit={unlock} />
+            <>
+              <KeyForm token={token} setToken={setToken} busy={busy} message={message} onSubmit={unlock} />
+              <ForgetKey
+                busy={busy}
+                confirm={confirmForget}
+                onAsk={() => setConfirmForget(true)}
+                onForget={() => void forgetKey()}
+              />
+            </>
           ) : null}
           {mode === "app" ? (
+            <>
             <SignedIn
               status={status}
               message={message}
@@ -257,10 +298,48 @@ export function SetupPanel() {
               onCopy={() => void copyAddress()}
               onCopyKey={() => void copyKey()}
             />
+            <ForgetKey
+              busy={busy}
+              confirm={confirmForget}
+              onAsk={() => setConfirmForget(true)}
+              onForget={() => void forgetKey()}
+            />
+            </>
           ) : null}
         </CardContent>
       </Card>
     </main>
+  )
+}
+
+function ForgetKey({
+  busy,
+  confirm,
+  onAsk,
+  onForget,
+}: {
+  busy: boolean
+  confirm: boolean
+  onAsk: () => void
+  onForget: () => void
+}) {
+  if (confirm) {
+    return (
+      <div className="flex flex-col gap-2">
+        <p className="text-sm leading-relaxed text-muted-foreground">
+          Старый ключ перестанет работать. Сервер выйдет из Telegram, и вход начнётся заново.
+        </p>
+        <Button type="button" variant="destructive" className="w-full" disabled={busy} onClick={onForget}>
+          {busy ? <LoaderCircle className="animate-spin" /> : null}
+          Отключить Telegram и забыть ключ
+        </Button>
+      </div>
+    )
+  }
+  return (
+    <Button type="button" variant="ghost" className="w-full" disabled={busy} onClick={onAsk}>
+      Сбросить ключ
+    </Button>
   )
 }
 

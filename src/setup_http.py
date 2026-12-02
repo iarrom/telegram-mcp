@@ -66,6 +66,27 @@ def register_setup_routes(
             verifier.replace(token)
             return JSONResponse({"token": token}, headers=NO_STORE)
 
+    @server.custom_route("/api/setup/key/reset", methods=["POST"])
+    async def forget_key(request: Request) -> Response:
+        if not await _confirmed(request):
+            return JSONResponse({"error": "confirm"}, status_code=400, headers=NO_STORE)
+        async with key_lock:
+            pinned = os.environ.get("MCP_AUTH_TOKEN", "").strip()
+            if pinned:
+                return JSONResponse(
+                    {
+                        "error": "env_key",
+                        "detail": "Ключ задан переменной MCP_AUTH_TOKEN. Удали её в Railway и перезапусти сервис.",
+                    },
+                    status_code=409,
+                    headers=NO_STORE,
+                )
+            if setup is not None:
+                await setup.reset()
+            key_path.unlink(missing_ok=True)
+            verifier.replace("")
+            return JSONResponse({"created": False}, headers=NO_STORE)
+
     @server.custom_route("/api/setup/status", methods=["GET"])
     @protected
     async def status(_: Request) -> Response:
@@ -107,6 +128,14 @@ def register_setup_routes(
         server._custom_starlette_routes.append(
             Mount("/", app=StaticFiles(directory=static_dir, html=True), name="setup-ui")
         )
+
+
+async def _confirmed(request: Request) -> bool:
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("confirm") is True
 
 
 def _bearer(request: Request) -> str:

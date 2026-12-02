@@ -312,7 +312,8 @@ class HttpTests(unittest.TestCase):
                 data_dir=Path(folder),
                 update_check_interval_seconds=0,
             )
-            app = build_app(settings, _FakeTelegram(), _FakeSetup())
+            setup = _FakeSetup()
+            app = build_app(settings, _FakeTelegram(), setup)
             config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
             server = uvicorn.Server(config)
             thread = threading.Thread(target=server.run, daemon=True)
@@ -356,7 +357,78 @@ class HttpTests(unittest.TestCase):
                 }
                 raw = _request(port, "POST", "/mcp", body=json.dumps(initialize).encode(), token=token)
                 self.assertIn("telegram-mcp", raw)
+
+                with self.assertRaises(urllib.error.HTTPError) as unconfirmed:
+                    _request(port, "POST", "/api/setup/key/reset", body=b"{}")
+                self.assertEqual(unconfirmed.exception.code, 400)
+                self.assertTrue(json.loads(_request(port, "GET", "/api/setup/key"))["created"])
+
+                forgotten = json.loads(
+                    _request(port, "POST", "/api/setup/key/reset", body=b'{"confirm":true}')
+                )
+                self.assertFalse(forgotten["created"])
+                self.assertEqual(setup.reset_calls, 1)
+                self.assertFalse((Path(folder) / "auth_token.txt").exists())
+                with self.assertRaises(urllib.error.HTTPError) as old_token:
+                    _request(port, "GET", "/api/setup/status", token=token)
+                self.assertEqual(old_token.exception.code, 401)
+                with self.assertRaises(urllib.error.HTTPError) as old_mcp:
+                    _request(port, "POST", "/mcp", body=json.dumps(initialize).encode(), token=token)
+                self.assertEqual(old_mcp.exception.code, 401)
+
+                created_again = json.loads(_request(port, "POST", "/api/setup/key", body=b"{}"))
+                self.assertNotEqual(created_again["token"], token)
+                again = _request(
+                    port,
+                    "POST",
+                    "/mcp",
+                    body=json.dumps(initialize).encode(),
+                    token=created_again["token"],
+                )
+                self.assertIn("telegram-mcp", again)
             finally:
+                server.should_exit = True
+                thread.join(timeout=5)
+
+    def test_a_railway_variable_keeps_the_key_from_being_forgotten(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            settings = Settings(
+                api_id=1,
+                api_hash="hash",
+                session_string="",
+                mcp_auth_token="test-token-12345678",
+                host="127.0.0.1",
+                port=9,
+                public_base_url="http://127.0.0.1:9",
+                webhook_url=None,
+                webhook_secret=None,
+                rate_limit_per_minute=12,
+                min_send_interval_seconds=0,
+                data_dir=Path(folder),
+                update_check_interval_seconds=0,
+            )
+            setup = _FakeSetup()
+            app = build_app(settings, _FakeTelegram(), setup)
+            config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+            server = uvicorn.Server(config)
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            previous = os.environ.get("MCP_AUTH_TOKEN")
+            os.environ["MCP_AUTH_TOKEN"] = "test-token-12345678"
+            try:
+                _wait_until_started(server)
+                port = server.servers[0].sockets[0].getsockname()[1]
+                with self.assertRaises(urllib.error.HTTPError) as pinned:
+                    _request(port, "POST", "/api/setup/key/reset", body=b'{"confirm":true}')
+                self.assertEqual(pinned.exception.code, 409)
+                self.assertEqual(setup.reset_calls, 0)
+                status = json.loads(_request(port, "GET", "/api/setup/status", token=settings.mcp_auth_token))
+                self.assertEqual(status["state"], "idle")
+            finally:
+                if previous is None:
+                    os.environ.pop("MCP_AUTH_TOKEN", None)
+                else:
+                    os.environ["MCP_AUTH_TOKEN"] = previous
                 server.should_exit = True
                 thread.join(timeout=5)
 
@@ -635,6 +707,9 @@ def _release_fetch(method: str, url: str, headers: dict[str, str], body: bytes |
 
 
 class _FakeSetup:
+    def __init__(self) -> None:
+        self.reset_calls = 0
+
     async def status(self) -> dict[str, str]:
         return {"state": "idle", "detail": "", "qr_svg": ""}
 
@@ -645,6 +720,7 @@ class _FakeSetup:
         return {"state": "connected", "detail": "", "qr_svg": ""}
 
     async def reset(self) -> dict[str, str]:
+        self.reset_calls += 1
         return {"state": "idle", "detail": "", "qr_svg": ""}
 
 
