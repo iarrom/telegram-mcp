@@ -1,21 +1,5 @@
-# Next.js template
+# Страница входа
 
-This is a Next.js template with shadcn/ui.
+Это интерфейс, который открывается по ссылке Railway. Инструкция для запуска и подключения клиентов лежит в [корневом README](../README.md).
 
-## Adding components
-
-To add components to your app, run the following command:
-
-```bash
-npx shadcn@latest add button
-```
-
-This will place the ui components in the `components` directory.
-
-## Using components
-
-To use the components in your app, import them as follows:
-
-```tsx
-import { Button } from "@/components/ui/button";
-```
+Страница собирается вместе с сервером в Docker. Отдельно её ставить не нужно.

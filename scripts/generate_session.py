@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Create a TG_SESSION_STRING on your own computer.
+"""Optional local login for TG_SESSION_STRING.
 
-Telegram often refuses login codes that originate from a datacenter, so run
-this locally once and paste the result into the host's environment.
+The normal path is the homepage QR code after deploy. Use this script only
+when that page is unavailable. The printed string is a full account login.
 """
 
 from __future__ import annotations
