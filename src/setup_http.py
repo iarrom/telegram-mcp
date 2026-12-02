@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import secrets
 from collections.abc import Awaitable, Callable
 from functools import wraps
 from pathlib import Path
@@ -25,8 +28,11 @@ def register_setup_routes(
     settings: Settings,
     setup: SetupLogin | None,
     static_dir: Path | None,
+    verifier: StaticTokenVerifier | None = None,
 ) -> None:
-    verifier = StaticTokenVerifier(settings.mcp_auth_token)
+    verifier = verifier or StaticTokenVerifier(settings.mcp_auth_token)
+    key_path = settings.data_dir / "auth_token.txt"
+    key_lock = asyncio.Lock()
 
     def protected(handler: Callable[[Request], Awaitable[Response]]) -> Callable[[Request], Awaitable[Response]]:
         @wraps(handler)
@@ -38,6 +44,27 @@ def register_setup_routes(
             return await handler(request)
 
         return wrapped
+
+    @server.custom_route("/api/setup/key", methods=["GET"])
+    async def key_state(_: Request) -> Response:
+        return JSONResponse({"created": verifier.configured}, headers=NO_STORE)
+
+    @server.custom_route("/api/setup/key", methods=["POST"])
+    async def create_key(_: Request) -> Response:
+        async with key_lock:
+            if verifier.configured:
+                return JSONResponse({"error": "key_exists"}, status_code=409, headers=NO_STORE)
+            token = secrets.token_urlsafe(32)
+            key_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                fd = os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                return JSONResponse({"error": "key_exists"}, status_code=409, headers=NO_STORE)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(token + "\n")
+            os.chmod(key_path, 0o600)
+            verifier.replace(token)
+            return JSONResponse({"token": token}, headers=NO_STORE)
 
     @server.custom_route("/api/setup/status", methods=["GET"])
     @protected

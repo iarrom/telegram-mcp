@@ -26,38 +26,49 @@ class AuthRejected extends Error {}
 
 export function SetupPanel() {
   const [token, setToken] = useState("")
-  const [authorized, setAuthorized] = useState(false)
+  const [freshKey, setFreshKey] = useState("")
+  const [mode, setMode] = useState<"loading" | "create" | "reveal" | "paste" | "app">("loading")
   const [status, setStatus] = useState<SetupStatus | null>(null)
   const [password, setPassword] = useState("")
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState("")
   const [confirmReset, setConfirmReset] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [keyCopied, setKeyCopied] = useState(false)
 
   const loadStatus = useCallback(async (secret: string) => {
     const next = await request(secret, "/api/setup/status")
     setStatus(next)
-    setAuthorized(true)
     setMessage(next.detail)
     return next
   }, [])
 
   useEffect(() => {
-    const saved = sessionStorage.getItem(TOKEN_KEY) ?? ""
-    if (!saved) return
-    setToken(saved)
-    void loadStatus(saved).catch((error: unknown) => {
-      if (error instanceof AuthRejected) {
-        sessionStorage.removeItem(TOKEN_KEY)
-        setAuthorized(false)
-        setMessage("Ключ не подошёл. Вставь MCP_AUTH_TOKEN из Railway.")
+    void (async () => {
+      try {
+        const response = await fetch("/api/setup/key", { cache: "no-store" })
+        const body = (await response.json()) as { created?: boolean }
+        const saved = sessionStorage.getItem(TOKEN_KEY) ?? ""
+        if (!body.created) {
+          setMode("create")
+          return
+        }
+        if (!saved) {
+          setMode("paste")
+          return
+        }
+        setToken(saved)
+        await loadStatus(saved)
+        setMode("app")
+      } catch {
+        setMode("paste")
+        setMessage("Сервер не отвечает.")
       }
-    })
+    })()
   }, [loadStatus])
 
   useEffect(() => {
-    if (!authorized || !token) return
-    if (!status) return
+    if (mode !== "app" || !token || !status) return
     if (!["pending", "password", "connecting"].includes(status.state)) return
     const timer = window.setInterval(() => {
       void loadStatus(token).catch(() => {
@@ -65,7 +76,41 @@ export function SetupPanel() {
       })
     }, 2000)
     return () => window.clearInterval(timer)
-  }, [authorized, loadStatus, status, token])
+  }, [loadStatus, mode, status, token])
+
+  async function generateKey() {
+    setBusy(true)
+    setMessage("")
+    try {
+      const response = await fetch("/api/setup/key", { method: "POST", cache: "no-store" })
+      const body = (await response.json()) as { token?: string }
+      if (!response.ok || !body.token) {
+        setMode("paste")
+        setMessage("Ключ уже создан. Вставь сохранённую копию.")
+        return
+      }
+      setFreshKey(body.token)
+      setToken(body.token)
+      sessionStorage.setItem(TOKEN_KEY, body.token)
+      setMode("reveal")
+    } catch {
+      setMessage("Сервер не отвечает.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function continueAfterSave() {
+    setBusy(true)
+    try {
+      await loadStatus(token)
+      setMode("app")
+    } catch (error) {
+      setMessage(errorText(error))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function unlock(event: FormEvent) {
     event.preventDefault()
@@ -75,8 +120,9 @@ export function SetupPanel() {
     try {
       await loadStatus(secret)
       sessionStorage.setItem(TOKEN_KEY, secret)
+      setToken(secret)
+      setMode("app")
     } catch (error) {
-      setAuthorized(false)
       setMessage(error instanceof AuthRejected ? "Ключ не подошёл." : "Сервер не отвечает.")
     } finally {
       setBusy(false)
@@ -127,10 +173,15 @@ export function SetupPanel() {
   }
 
   async function copyAddress() {
-    const address = `${window.location.origin}/mcp`
-    await navigator.clipboard.writeText(address)
+    await copyText(mcpAddress)
     setCopied(true)
     window.setTimeout(() => setCopied(false), 2000)
+  }
+
+  async function copyKey() {
+    await copyText(freshKey || token)
+    setKeyCopied(true)
+    window.setTimeout(() => setKeyCopied(false), 2000)
   }
 
   const mcpAddress = typeof window === "undefined" ? "/mcp" : `${window.location.origin}/mcp`
@@ -141,12 +192,72 @@ export function SetupPanel() {
         <CardHeader>
           <CardTitle>Подключить Telegram</CardTitle>
           <CardDescription>
-            Код для входа появляется только после секретного ключа. Сканирует его тот аккаунт, который
-            будет работать с сервером.
+            {mode === "create" || mode === "reveal"
+              ? "Сначала создай ключ и сохрани его. Он нужен, чтобы потом подключать ChatGPT, Cursor и другие клиенты."
+              : "Код для входа в Telegram открывается только с сохранённым ключом."}
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
-          {authorized ? <SignedIn status={status} message={message} mcpAddress={mcpAddress} password={password} setPassword={setPassword} busy={busy} copied={copied} confirmReset={confirmReset} setConfirmReset={setConfirmReset} onBegin={() => void begin()} onPassword={sendPassword} onReset={() => void resetLogin()} onCopy={() => void copyAddress()} /> : <KeyForm token={token} setToken={setToken} busy={busy} message={message} onSubmit={unlock} />}
+          {mode === "loading" ? (
+            <div className="flex justify-center py-6">
+              <LoaderCircle className="animate-spin" />
+            </div>
+          ) : null}
+          {mode === "create" ? (
+            <div className="flex flex-col gap-3">
+              <Button type="button" className="w-full" disabled={busy} onClick={() => void generateKey()}>
+                {busy ? <LoaderCircle className="animate-spin" /> : null}
+                Создать ключ
+              </Button>
+              {message ? <p className="text-sm text-destructive">{message}</p> : null}
+            </div>
+          ) : null}
+          {mode === "reveal" ? (
+            <div className="flex flex-col gap-3">
+              <Label htmlFor="fresh-key">Твой ключ</Label>
+              <div className="flex items-start gap-2">
+                <textarea
+                  id="fresh-key"
+                  readOnly
+                  rows={3}
+                  value={freshKey}
+                  className="w-full resize-none rounded-lg border border-input bg-transparent px-2.5 py-2 font-mono text-xs break-all"
+                />
+                <Button type="button" variant="outline" onClick={() => void copyKey()} aria-label="Скопировать ключ">
+                  {keyCopied ? <Check /> : <Copy />}
+                </Button>
+              </div>
+              <p className="text-sm leading-relaxed text-muted-foreground">
+                Сохрани его в менеджер паролей или заметку. Страница покажет ключ только сейчас.
+              </p>
+              <Button type="button" className="w-full" disabled={busy} onClick={() => void continueAfterSave()}>
+                Я сохранил ключ
+              </Button>
+            </div>
+          ) : null}
+          {mode === "paste" ? (
+            <KeyForm token={token} setToken={setToken} busy={busy} message={message} onSubmit={unlock} />
+          ) : null}
+          {mode === "app" ? (
+            <SignedIn
+              status={status}
+              message={message}
+              mcpAddress={mcpAddress}
+              freshKey={freshKey}
+              keyCopied={keyCopied}
+              password={password}
+              setPassword={setPassword}
+              busy={busy}
+              copied={copied}
+              confirmReset={confirmReset}
+              setConfirmReset={setConfirmReset}
+              onBegin={() => void begin()}
+              onPassword={sendPassword}
+              onReset={() => void resetLogin()}
+              onCopy={() => void copyAddress()}
+              onCopyKey={() => void copyKey()}
+            />
+          ) : null}
         </CardContent>
       </Card>
     </main>
@@ -177,7 +288,7 @@ function KeyForm({
           spellCheck={false}
           value={token}
           onChange={(event) => setToken(event.target.value)}
-          placeholder="MCP_AUTH_TOKEN"
+          placeholder="Сохранённый ключ"
           required
           minLength={16}
         />
@@ -195,6 +306,8 @@ function SignedIn({
   status,
   message,
   mcpAddress,
+  freshKey,
+  keyCopied,
   password,
   setPassword,
   busy,
@@ -205,10 +318,13 @@ function SignedIn({
   onPassword,
   onReset,
   onCopy,
+  onCopyKey,
 }: {
   status: SetupStatus | null
   message: string
   mcpAddress: string
+  freshKey: string
+  keyCopied: boolean
   password: string
   setPassword: (value: string) => void
   busy: boolean
@@ -219,8 +335,26 @@ function SignedIn({
   onPassword: (event: FormEvent) => void
   onReset: () => void
   onCopy: () => void
+  onCopyKey: () => void
 }) {
   const state = status?.state ?? "idle"
+  const savedKey = freshKey ? (
+    <div className="flex flex-col gap-2">
+      <Label htmlFor="saved-key">Ключ для клиентов</Label>
+      <div className="flex items-start gap-2">
+        <textarea
+          id="saved-key"
+          readOnly
+          rows={3}
+          value={freshKey}
+          className="w-full resize-none rounded-lg border border-input bg-transparent px-2.5 py-2 font-mono text-xs break-all"
+        />
+        <Button type="button" variant="outline" onClick={onCopyKey} aria-label="Скопировать ключ">
+          {keyCopied ? <Check /> : <Copy />}
+        </Button>
+      </div>
+    </div>
+  ) : null
 
   if (state === "connected") {
     return (
@@ -233,8 +367,9 @@ function SignedIn({
           </Button>
         </div>
         <p className="text-xs leading-relaxed text-muted-foreground">
-          В клиенте добавь заголовок Authorization: Bearer и тот же ключ, которым ты открыл эту страницу.
+          В клиенте укажи этот адрес и заголовок Authorization: Bearer с ключом, который ты сохранил.
         </p>
+        {savedKey}
         {confirmReset ? (
           <Button type="button" variant="destructive" disabled={busy} onClick={onReset}>
             Отключить и войти заново
@@ -345,4 +480,12 @@ function errorText(error: unknown) {
   if (error instanceof AuthRejected) return "Ключ не подошёл."
   if (error instanceof Error && error.message) return error.message
   return "Сервер не отвечает."
+}
+
+async function copyText(value: string) {
+  try {
+    await navigator.clipboard.writeText(value)
+  } catch {
+    // The field stays selectable when the browser blocks the clipboard.
+  }
 }

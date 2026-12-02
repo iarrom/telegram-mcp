@@ -58,11 +58,12 @@ def build_server(
             await updater.stop()
             await service.stop()
 
+    verifier = StaticTokenVerifier(settings.mcp_auth_token)
     server = MCPServer(
         "telegram-mcp",
         instructions=INSTRUCTIONS,
         lifespan=lifespan,
-        token_verifier=StaticTokenVerifier(settings.mcp_auth_token),
+        token_verifier=verifier,
         auth=AuthSettings(
             issuer_url=settings.public_base_url,
             resource_server_url=settings.public_base_url,
@@ -71,7 +72,7 @@ def build_server(
         ),
     )
     _register_tools(server, service, updater)
-    _register_routes(server, service, settings, setup, static_dir, updater)
+    _register_routes(server, service, settings, setup, static_dir, updater, verifier)
     return server
 
 
@@ -210,9 +211,9 @@ def _register_tools(server: MCPServer, service: TelegramService, updater: Update
     async def update_server(force: bool = False) -> str:
         """Install the latest GitHub release.
 
-        Railway redeploys the branch this service tracks. Docker sends UPDATE_WEBHOOK_URL.
+        Railway deploys the commit the release tag points at. Docker sends UPDATE_WEBHOOK_URL.
         With neither one configured, the result says which variables to set.
-        force: redeploy again even when this release was already requested, or when versions already match.
+        force: deploy again even when this release was already requested, or when versions already match.
         """
         return await telegram_tools.update_server(updater, force=force)
 
@@ -233,6 +234,7 @@ def _register_routes(
     setup: SetupLogin | None,
     static_dir: Path | None,
     updater: Updater,
+    verifier: StaticTokenVerifier,
 ) -> None:
     if static_dir is None:
 
@@ -262,7 +264,7 @@ def _register_routes(
             }
         )
 
-    register_setup_routes(server, settings, setup, static_dir)
+    register_setup_routes(server, settings, setup, static_dir, verifier)
 
 
 def main() -> None:

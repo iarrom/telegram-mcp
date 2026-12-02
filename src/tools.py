@@ -9,6 +9,7 @@ import os
 import urllib.error
 import urllib.request
 from collections.abc import Awaitable
+from dataclasses import asdict
 from io import BytesIO
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -19,6 +20,7 @@ from telethon.tl.types import ReactionEmoji
 
 from src.guardrails import PausedError, RateLimitError
 from src.tg_client import TelegramNotConnected, TelegramService
+from src.updater import Updater, info_payload
 
 logger = logging.getLogger(__name__)
 
@@ -290,3 +292,24 @@ def _filename(url: str, content_type: str | None, disposition: str) -> str:
         return path_name
     extension = mimetypes.guess_extension(content_type or "") or ""
     return f"file{extension}"
+
+
+async def check_update(updater: Updater, force: bool = False) -> str:
+    info = await updater.check_for_update(force=force)
+    return json.dumps(
+        info_payload(info, mode=updater.mode, auto_update=updater.auto_update),
+        ensure_ascii=False,
+    )
+
+
+async def update_server(updater: Updater, force: bool = False) -> str:
+    action = await updater.apply_update(force=force)
+    return json.dumps(asdict(action), ensure_ascii=False)
+
+
+def set_auto_update(updater: Updater, enabled: bool) -> str:
+    try:
+        updater.set_auto_update(enabled)
+    except OSError as exc:
+        return fail(f"could not save auto-update setting: {exc}")
+    return ok({"auto_update": updater.auto_update, "mode": updater.mode})

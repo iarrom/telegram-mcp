@@ -6,7 +6,14 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-REQUIRED_ENV = ("TG_API_ID", "TG_API_HASH", "MCP_AUTH_TOKEN")
+REQUIRED_ENV = ("TG_API_ID", "TG_API_HASH")
+
+
+def read_saved_token(data_dir: Path) -> str:
+    path = data_dir / "auth_token.txt"
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8").strip()
 
 
 def read_saved_session(data_dir: Path) -> str:
@@ -63,9 +70,11 @@ class Settings:
         if missing:
             raise SystemExit("Missing required environment variables: " + ", ".join(missing))
 
-        token = os.environ["MCP_AUTH_TOKEN"].strip()
-        if len(token) < 16:
+        data_dir = Path(os.environ.get("DATA_DIR") or "./data")
+        token = os.environ.get("MCP_AUTH_TOKEN", "").strip() or read_saved_token(data_dir)
+        if token and len(token) < 16:
             raise SystemExit("MCP_AUTH_TOKEN must be at least 16 characters")
+        session_string = os.environ.get("TG_SESSION_STRING", "").strip() or read_saved_session(data_dir)
 
         try:
             api_id = int(os.environ["TG_API_ID"].strip())
@@ -78,8 +87,6 @@ class Settings:
         webhook_secret = os.environ.get("WEBHOOK_SECRET", "").strip() or None
         rate_limit = int(os.environ.get("RATE_LIMIT_PER_MINUTE") or "12")
         min_interval = float(os.environ.get("MIN_SEND_INTERVAL_SECONDS") or "2")
-        data_dir = Path(os.environ.get("DATA_DIR") or "./data")
-        session_string = os.environ.get("TG_SESSION_STRING", "").strip() or read_saved_session(data_dir)
         update_repo = os.environ.get("UPDATE_REPO", "").strip() or "iarrom/telegram-mcp"
         update_interval = int(os.environ.get("UPDATE_CHECK_INTERVAL_SECONDS") or "3600")
         auto_update = os.environ.get("AUTO_UPDATE", "").strip().lower() in {"1", "true", "yes", "on"}
