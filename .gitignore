@@ -1,0 +1,11 @@
+.env
+*.session
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+data/
+.firecrawl/
+.DS_Store

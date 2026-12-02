@@ -1,0 +1,292 @@
+"""MCP tool implementations for the connected Telegram account."""
+
+from __future__ import annotations
+
+import json
+import logging
+import mimetypes
+import os
+import urllib.error
+import urllib.request
+from collections.abc import Awaitable
+from io import BytesIO
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from telethon.errors import FloodWaitError, PeerFloodError, SlowModeWaitError
+from telethon.tl.functions.messages import SendReactionRequest
+from telethon.tl.types import ReactionEmoji
+
+from src.guardrails import PausedError, RateLimitError
+from src.tg_client import TelegramNotConnected, TelegramService
+
+logger = logging.getLogger(__name__)
+
+MAX_TEXT = 4096
+
+
+def ok(payload: dict[str, Any]) -> str:
+    return json.dumps({"ok": True, **payload}, ensure_ascii=False, default=str)
+
+
+def fail(error: object) -> str:
+    return json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False)
+
+
+async def run(tg: TelegramService, action: Awaitable[str]) -> str:
+    try:
+        return await action
+    except (PausedError, RateLimitError, LookupError, TelegramNotConnected) as exc:
+        return fail(exc)
+    except FloodWaitError as exc:
+        return fail(f"Telegram flood wait, retry after {exc.seconds} seconds")
+    except SlowModeWaitError as exc:
+        return fail(f"Telegram slow mode, retry after {exc.seconds} seconds")
+    except PeerFloodError:
+        tg.guard.pause("peer_flood")
+        return fail("Telegram peer flood protection. Sending was paused; send /start to Saved Messages later.")
+    except Exception as exc:
+        logger.exception("telegram tool failed")
+        return fail(f"{type(exc).__name__}: {exc}")
+
+
+def _limit(value: int, default: int, upper: int) -> int:
+    if value <= 0:
+        return default
+    return min(value, upper)
+
+
+async def list_dialogs(tg: TelegramService, limit: int = 30, unread_only: bool = False) -> str:
+    async def action() -> str:
+        await tg.ensure_connected()
+        bounded = _limit(limit, 30, 100)
+        dialogs: list[dict[str, Any]] = []
+        scan_cap = bounded if not unread_only else 500
+        async for dialog in tg.client.iter_dialogs(limit=scan_cap):
+            if unread_only and dialog.unread_count <= 0:
+                continue
+            preview = ""
+            if dialog.message is not None and dialog.message.message:
+                preview = " ".join(dialog.message.message.split())[:180]
+            described = tg.describe_entity(dialog.entity)
+            dialogs.append(
+                {
+                    **described,
+                    "unread": dialog.unread_count,
+                    "pinned": bool(getattr(dialog, "pinned", False)),
+                    "last_message": preview,
+                }
+            )
+            if len(dialogs) >= bounded:
+                break
+        return ok({"dialogs": dialogs})
+
+    return await run(tg, action())
+
+
+async def get_messages(tg: TelegramService, chat: str, limit: int = 20) -> str:
+    async def action() -> str:
+        entity = await tg.resolve_chat(chat)
+        bounded = _limit(limit, 20, 50)
+        messages = []
+        async for message in tg.client.iter_messages(entity, limit=bounded):
+            messages.append(_message_dict(message))
+        messages.reverse()
+        return ok({"chat": tg.describe_entity(entity), "messages": messages})
+
+    return await run(tg, action())
+
+
+async def search_messages(tg: TelegramService, query: str, chat: str | None = None, limit: int = 20) -> str:
+    async def action() -> str:
+        await tg.ensure_connected()
+        cleaned = query.strip()
+        if not cleaned:
+            raise LookupError("query is required")
+        entity = await tg.resolve_chat(chat) if chat else None
+        bounded = _limit(limit, 20, 30)
+        messages = []
+        async for message in tg.client.iter_messages(entity, search=cleaned, limit=bounded):
+            item = _message_dict(message)
+            item["chat_id"] = message.chat_id
+            messages.append(item)
+        messages.reverse()
+        return ok({"query": cleaned, "messages": messages})
+
+    return await run(tg, action())
+
+
+async def send_message(tg: TelegramService, chat: str, text: str, reply_to: int | None = None) -> str:
+    async def action() -> str:
+        body = text.strip()
+        if not body:
+            raise LookupError("text is required")
+        if len(body) > MAX_TEXT:
+            raise LookupError(f"text is longer than {MAX_TEXT} characters")
+        entity = await tg.resolve_chat(chat)
+        await tg.guard.before_send()
+        try:
+            async with tg.client.action(entity, "typing"):
+                await _pause_for_typing(body)
+        except Exception:
+            logger.debug("typing indicator failed", exc_info=True)
+        sent = await tg.client.send_message(entity, body, reply_to=reply_to or None)
+        return ok({"chat": tg.describe_entity(entity), "message_id": sent.id})
+
+    return await run(tg, action())
+
+
+async def send_gif(tg: TelegramService, chat: str, query: str) -> str:
+    async def action() -> str:
+        cleaned = query.strip()
+        if not cleaned:
+            raise LookupError("query is required")
+        entity = await tg.resolve_chat(chat)
+        await tg.guard.before_send()
+        if cleaned.startswith(("http://", "https://")):
+            sent = await _send_downloaded_file(tg, entity, cleaned, caption=None, force_gif=True)
+            return ok({"chat": tg.describe_entity(entity), "message_id": sent.id, "source": "url"})
+
+        results = await tg.client.inline_query("gif", cleaned[:80])
+        if not results:
+            raise LookupError(f"no GIF found for: {cleaned}")
+        sent = await results[0].click(entity)
+        return ok(
+            {
+                "chat": tg.describe_entity(entity),
+                "query": cleaned,
+                "message_id": getattr(sent, "id", None),
+                "source": "gif",
+            }
+        )
+
+    return await run(tg, action())
+
+
+async def send_file(tg: TelegramService, chat: str, url: str, caption: str | None = None) -> str:
+    async def action() -> str:
+        entity = await tg.resolve_chat(chat)
+        await tg.guard.before_send()
+        text = (caption or "").strip() or None
+        if text and len(text) > MAX_TEXT:
+            raise LookupError(f"caption is longer than {MAX_TEXT} characters")
+        sent = await _send_downloaded_file(tg, entity, url, caption=text, force_gif=False)
+        return ok({"chat": tg.describe_entity(entity), "message_id": sent.id})
+
+    return await run(tg, action())
+
+
+async def react_to_message(tg: TelegramService, chat: str, message_id: int, emoji: str) -> str:
+    async def action() -> str:
+        if message_id <= 0:
+            raise LookupError("message_id must be positive")
+        entity = await tg.resolve_chat(chat)
+        await tg.guard.before_send()
+        reaction = [ReactionEmoji(emoticon=emoji)] if emoji.strip() else []
+        peer = await tg.client.get_input_entity(entity)
+        await tg.client(SendReactionRequest(peer=peer, msg_id=message_id, reaction=reaction))
+        return ok({"chat": tg.describe_entity(entity), "message_id": message_id, "emoji": emoji.strip()})
+
+    return await run(tg, action())
+
+
+async def mark_as_read(tg: TelegramService, chat: str) -> str:
+    async def action() -> str:
+        entity = await tg.resolve_chat(chat)
+        await tg.guard.before_send()
+        await tg.client.send_read_acknowledge(entity)
+        return ok({"chat": tg.describe_entity(entity), "marked_read": True})
+
+    return await run(tg, action())
+
+
+def _message_dict(message: Any) -> dict[str, Any]:
+    text = message.message or ""
+    sender = message.sender
+    return {
+        "id": message.id,
+        "date": message.date.isoformat() if message.date else None,
+        "text": text[:2000],
+        "truncated": len(text) > 2000,
+        "out": bool(message.out),
+        "sender_id": message.sender_id,
+        "sender_name": _name(sender),
+        "reply_to": getattr(getattr(message, "reply_to", None), "reply_to_msg_id", None),
+        "has_media": message.media is not None,
+    }
+
+
+def _name(sender: Any) -> str | None:
+    if sender is None:
+        return None
+    first = getattr(sender, "first_name", None)
+    last = getattr(sender, "last_name", None)
+    if first or last:
+        return " ".join(part for part in (first, last) if part)
+    return getattr(sender, "title", None) or getattr(sender, "username", None)
+
+
+async def _pause_for_typing(text: str) -> None:
+    import asyncio
+
+    delay = min(3.0, 0.4 + len(text) / 80)
+    await asyncio.sleep(delay)
+
+
+async def _send_downloaded_file(
+    tg: TelegramService,
+    entity: Any,
+    url: str,
+    *,
+    caption: str | None,
+    force_gif: bool,
+) -> Any:
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise LookupError("url must be an http or https link")
+    data, filename, content_type = await _download(url, tg.max_upload_bytes)
+    stream = BytesIO(data)
+    stream.name = filename
+    is_gif = force_gif or filename.lower().endswith(".gif") or content_type == "image/gif"
+    return await tg.client.send_file(
+        entity,
+        stream,
+        caption=caption,
+        force_document=not is_gif and not (content_type or "").startswith(("image/", "video/")),
+        supports_streaming=is_gif or (content_type or "").startswith("video/"),
+    )
+
+
+async def _download(url: str, max_bytes: int) -> tuple[bytes, str, str | None]:
+    import asyncio
+
+    def fetch() -> tuple[bytes, str, str | None]:
+        request = urllib.request.Request(url, headers={"User-Agent": "telegram-mcp"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            content_type = response.headers.get_content_type()
+            disposition = response.headers.get("Content-Disposition", "")
+            filename = _filename(url, content_type, disposition)
+            data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise LookupError(f"file is larger than {max_bytes // (1024 * 1024)} MB")
+        if not data:
+            raise LookupError("downloaded file is empty")
+        return data, filename, content_type
+
+    try:
+        return await asyncio.to_thread(fetch)
+    except urllib.error.URLError as exc:
+        raise LookupError(f"could not download file: {exc.reason}") from exc
+
+
+def _filename(url: str, content_type: str | None, disposition: str) -> str:
+    if "filename=" in disposition:
+        raw = disposition.split("filename=", 1)[1].strip().strip('"')
+        name = os.path.basename(raw)
+        if name:
+            return name
+    path_name = os.path.basename(unquote(urlparse(url).path))
+    if path_name:
+        return path_name
+    extension = mimetypes.guess_extension(content_type or "") or ""
+    return f"file{extension}"
