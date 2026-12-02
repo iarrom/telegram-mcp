@@ -13,9 +13,10 @@ from pathlib import Path
 import uvicorn
 
 from src.auth import StaticTokenVerifier
-from src.config import Settings, load_dotenv
+from src.config import Settings, load_dotenv, read_saved_session
 from src.guardrails import Guardrails, PausedError, RateLimitError
 from src.server import build_app
+from src.setup_login import qr_svg
 from src.tools import list_dialogs, send_file, send_message
 from src.webhook import Webhook
 
@@ -109,6 +110,23 @@ class ConfigTests(unittest.TestCase):
             del os.environ["SAMPLE_KEY"]
             path.unlink(missing_ok=True)
 
+    def test_saved_session_is_read_from_disk(self) -> None:
+        folder = Path("data-test-session")
+        folder.mkdir(exist_ok=True)
+        (folder / "session.txt").write_text("saved-session\n", encoding="utf-8")
+        try:
+            self.assertEqual(read_saved_session(folder), "saved-session")
+        finally:
+            (folder / "session.txt").unlink(missing_ok=True)
+            folder.rmdir()
+
+
+class QrTests(unittest.TestCase):
+    def test_qr_is_a_local_svg(self) -> None:
+        svg = qr_svg("tg://login?token=abc")
+        self.assertTrue(svg.startswith("<svg"))
+        self.assertNotIn("<script", svg.lower())
+
 
 class HttpTests(unittest.TestCase):
     def test_health_is_public_and_mcp_requires_the_bearer_token(self) -> None:
@@ -180,6 +198,64 @@ class HttpTests(unittest.TestCase):
         finally:
             server.should_exit = True
             thread.join(timeout=5)
+
+    def test_setup_api_requires_the_same_token(self) -> None:
+        settings = Settings(
+            api_id=1,
+            api_hash="hash",
+            session_string="",
+            mcp_auth_token="test-token-12345678",
+            host="127.0.0.1",
+            port=9,
+            public_base_url="http://127.0.0.1:9",
+            webhook_url=None,
+            webhook_secret=None,
+            rate_limit_per_minute=12,
+            min_send_interval_seconds=0,
+            data_dir=Path("."),
+        )
+        app = build_app(settings, _FakeTelegram(), _FakeSetup())
+        config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            _wait_until_started(server)
+            port = server.servers[0].sockets[0].getsockname()[1]
+            with self.assertRaises(urllib.error.HTTPError) as missing:
+                _request(port, "GET", "/api/setup/status")
+            self.assertEqual(missing.exception.code, 401)
+
+            status = json.loads(_request(port, "GET", "/api/setup/status", token=settings.mcp_auth_token))
+            self.assertEqual(status["state"], "idle")
+            self.assertNotIn("session", json.dumps(status))
+
+            with self.assertRaises(urllib.error.HTTPError) as empty_password:
+                _request(
+                    port,
+                    "POST",
+                    "/api/setup/password",
+                    body=b'{"password":""}',
+                    token=settings.mcp_auth_token,
+                )
+            self.assertEqual(empty_password.exception.code, 400)
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+
+
+class _FakeSetup:
+    async def status(self) -> dict[str, str]:
+        return {"state": "idle", "detail": "", "qr_svg": ""}
+
+    async def start(self) -> dict[str, str]:
+        return {"state": "pending", "detail": "", "qr_svg": "<svg></svg>"}
+
+    async def submit_password(self, password: str) -> dict[str, str]:
+        return {"state": "connected", "detail": "", "qr_svg": ""}
+
+    async def reset(self) -> dict[str, str]:
+        return {"state": "idle", "detail": "", "qr_svg": ""}
 
 
 class _FakeTelegram:

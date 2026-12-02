@@ -3,20 +3,26 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import uvicorn
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from src import tools as telegram_tools
 from src.auth import StaticTokenVerifier
 from src.config import Settings
 from src.guardrails import Guardrails
+from src.setup_http import register_setup_routes
+from src.setup_login import SetupLogin
 from src.tg_client import TelegramService
-from src import tools as telegram_tools
+from src.updater import Updater
 from src.webhook import Webhook
 
 logger = logging.getLogger(__name__)
@@ -27,17 +33,29 @@ INSTRUCTIONS = (
     "Read the relevant chat before you write. Keep outgoing messages short and specific. "
     "Use chat ids returned by list_dialogs when you call another tool. "
     "If a tool returns paused, flood wait, or rate limit, stop sending. "
-    "The owner pauses sending by writing /stop to Saved Messages and resumes with /start."
+    "The owner pauses sending by writing /stop to Saved Messages and resumes with /start. "
+    "Use check_update to compare this server with the latest GitHub release, update_server to install it, "
+    "and set_auto_update to install later releases without another call."
 )
 
 
-def build_server(settings: Settings, service: TelegramService) -> MCPServer:
+def build_server(
+    settings: Settings,
+    service: TelegramService,
+    setup: SetupLogin | None = None,
+    static_dir: Path | None = None,
+    updater: Updater | None = None,
+) -> MCPServer:
+    updater = updater or Updater.from_settings(settings)
+
     @asynccontextmanager
-    async def lifespan(_: MCPServer) -> AsyncIterator[dict[str, TelegramService]]:
+    async def lifespan(_: MCPServer) -> AsyncIterator[dict[str, object]]:
         await service.start()
+        await updater.start()
         try:
-            yield {"telegram": service}
+            yield {"telegram": service, "updater": updater}
         finally:
+            await updater.stop()
             await service.stop()
 
     server = MCPServer(
@@ -52,25 +70,59 @@ def build_server(settings: Settings, service: TelegramService) -> MCPServer:
             validate_token_resource=False,
         ),
     )
-    _register_tools(server, service)
-    _register_routes(server, service)
+    _register_tools(server, service, updater)
+    _register_routes(server, service, settings, setup, static_dir, updater)
     return server
 
 
-def build_app(settings: Settings, service: TelegramService):
-    server = build_server(settings, service)
+def build_app(
+    settings: Settings,
+    service: TelegramService,
+    setup: SetupLogin | None = None,
+    static_dir: Path | None = None,
+    updater: Updater | None = None,
+):
+    server = build_server(settings, service, setup, static_dir, updater)
     # host 0.0.0.0 keeps DNS-rebinding protection off so a public Railway host is accepted.
     # The bearer token is what protects /mcp. /health stays public for the platform probe.
-    return server.streamable_http_app(
+    app = server.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=True,
         # JSON responses avoid SSE buffering on ordinary HTTPS proxies.
         json_response=True,
         host="0.0.0.0",
     )
+    app.add_middleware(SecurityHeaders)
+    return app
 
 
-def _register_tools(server: MCPServer, service: TelegramService) -> None:
+class SecurityHeaders:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.extend(
+                    (
+                        (b"x-frame-options", b"DENY"),
+                        (b"x-content-type-options", b"nosniff"),
+                        (b"referrer-policy", b"no-referrer"),
+                        (b"x-robots-tag", b"noindex"),
+                    )
+                )
+                message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+def _register_tools(server: MCPServer, service: TelegramService, updater: Updater) -> None:
     @server.tool(name="list_dialogs")
     async def list_dialogs(limit: int = 30, unread_only: bool = False) -> str:
         """List private chats, groups, and channels on the connected account.
@@ -146,21 +198,71 @@ def _register_tools(server: MCPServer, service: TelegramService) -> None:
         """
         return await telegram_tools.mark_as_read(service, chat=chat)
 
+    @server.tool(name="check_update")
+    async def check_update(force: bool = False) -> str:
+        """Compare the running version with the latest GitHub release.
 
-def _register_routes(server: MCPServer, service: TelegramService) -> None:
-    @server.custom_route("/", methods=["GET"])
-    async def root(_: Request) -> Response:
-        return JSONResponse({"service": "telegram-mcp", "mcp": "/mcp", "health": "/health"})
+        force: when true, ignore the five-minute cache and ask GitHub again.
+        """
+        return await telegram_tools.check_update(updater, force=force)
+
+    @server.tool(name="update_server")
+    async def update_server(force: bool = False) -> str:
+        """Install the latest GitHub release.
+
+        Railway redeploys the branch this service tracks. Docker sends UPDATE_WEBHOOK_URL.
+        With neither one configured, the result says which variables to set.
+        force: redeploy again even when this release was already requested, or when versions already match.
+        """
+        return await telegram_tools.update_server(updater, force=force)
+
+    @server.tool(name="set_auto_update")
+    async def set_auto_update(enabled: bool) -> str:
+        """Turn automatic installs on or off.
+
+        enabled: when true, a newer GitHub release is installed on the next check.
+        The choice is stored in data/updater.json and kept across restarts.
+        """
+        return telegram_tools.set_auto_update(updater, enabled)
+
+
+def _register_routes(
+    server: MCPServer,
+    service: TelegramService,
+    settings: Settings,
+    setup: SetupLogin | None,
+    static_dir: Path | None,
+    updater: Updater,
+) -> None:
+    if static_dir is None:
+
+        @server.custom_route("/", methods=["GET"])
+        async def root(_: Request) -> Response:
+            return JSONResponse(
+                {
+                    "service": "telegram-mcp",
+                    "version": updater.current_version,
+                    "mcp": "/mcp",
+                    "health": "/health",
+                }
+            )
 
     @server.custom_route("/health", methods=["GET"])
     async def health(_: Request) -> Response:
+        info = updater.cached()
         return JSONResponse(
             {
                 "status": "ok",
                 "telegram_connected": service.is_connected,
                 "paused": service.guard.paused,
+                "version": info.current_version,
+                "latest_version": info.latest_version,
+                "update_available": info.update_available,
+                "auto_update": updater.auto_update,
             }
         )
+
+    register_setup_routes(server, settings, setup, static_dir)
 
 
 def main() -> None:
@@ -170,6 +272,7 @@ def main() -> None:
         api_id=settings.api_id,
         api_hash=settings.api_hash,
         session_string=settings.session_string,
+        session_path=settings.data_dir / "session.txt",
         guard=Guardrails(
             settings.rate_limit_per_minute,
             settings.min_send_interval_seconds,
@@ -178,9 +281,16 @@ def main() -> None:
         webhook=Webhook(settings.webhook_url, settings.webhook_secret),
         max_upload_bytes=settings.max_upload_bytes,
     )
-    app = build_app(settings, service)
+    setup = SetupLogin(service, settings.api_id, settings.api_hash)
+    app = build_app(settings, service, setup, _static_dir())
     logger.info("telegram-mcp listening on %s:%s", settings.host, settings.port)
     uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")
+
+
+def _static_dir() -> Path | None:
+    raw = os.environ.get("SETUP_STATIC_DIR", "")
+    path = Path(raw) if raw else Path(__file__).resolve().parent.parent / "setup_static"
+    return path if path.is_dir() else None
 
 
 if __name__ == "__main__":

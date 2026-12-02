@@ -6,7 +6,14 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-REQUIRED_ENV = ("TG_API_ID", "TG_API_HASH", "TG_SESSION_STRING", "MCP_AUTH_TOKEN")
+REQUIRED_ENV = ("TG_API_ID", "TG_API_HASH", "MCP_AUTH_TOKEN")
+
+
+def read_saved_session(data_dir: Path) -> str:
+    path = data_dir / "session.txt"
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8").strip()
 
 
 def load_dotenv(path: Path | None = None) -> None:
@@ -40,6 +47,14 @@ class Settings:
     min_send_interval_seconds: float
     data_dir: Path
     max_upload_bytes: int = 20 * 1024 * 1024
+    update_repo: str = "iarrom/telegram-mcp"
+    update_check_interval_seconds: int = 3600
+    auto_update: bool = False
+    railway_api_token: str | None = None
+    railway_service_id: str | None = None
+    railway_environment_id: str | None = None
+    update_webhook_url: str | None = None
+    update_webhook_token: str | None = None
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -64,11 +79,15 @@ class Settings:
         rate_limit = int(os.environ.get("RATE_LIMIT_PER_MINUTE") or "12")
         min_interval = float(os.environ.get("MIN_SEND_INTERVAL_SECONDS") or "2")
         data_dir = Path(os.environ.get("DATA_DIR") or "./data")
+        session_string = os.environ.get("TG_SESSION_STRING", "").strip() or read_saved_session(data_dir)
+        update_repo = os.environ.get("UPDATE_REPO", "").strip() or "iarrom/telegram-mcp"
+        update_interval = int(os.environ.get("UPDATE_CHECK_INTERVAL_SECONDS") or "3600")
+        auto_update = os.environ.get("AUTO_UPDATE", "").strip().lower() in {"1", "true", "yes", "on"}
 
         return cls(
             api_id=api_id,
             api_hash=os.environ["TG_API_HASH"].strip(),
-            session_string=os.environ["TG_SESSION_STRING"].strip(),
+            session_string=session_string,
             mcp_auth_token=token,
             host=os.environ.get("MCP_HOST", "0.0.0.0"),
             port=port,
@@ -78,4 +97,16 @@ class Settings:
             rate_limit_per_minute=max(1, rate_limit),
             min_send_interval_seconds=max(0.0, min_interval),
             data_dir=data_dir,
+            update_repo=update_repo,
+            update_check_interval_seconds=max(0, update_interval),
+            auto_update=auto_update,
+            railway_api_token=_optional("RAILWAY_API_TOKEN"),
+            railway_service_id=_optional("RAILWAY_SERVICE_ID"),
+            railway_environment_id=_optional("RAILWAY_ENVIRONMENT_ID"),
+            update_webhook_url=_optional("UPDATE_WEBHOOK_URL"),
+            update_webhook_token=_optional("UPDATE_WEBHOOK_TOKEN"),
         )
+
+
+def _optional(name: str) -> str | None:
+    return os.environ.get(name, "").strip() or None

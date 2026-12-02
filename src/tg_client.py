@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+from pathlib import Path
 from typing import Any
 
 from telethon import TelegramClient, events
@@ -29,6 +31,7 @@ class TelegramService:
         api_id: int,
         api_hash: str,
         session_string: str,
+        session_path: Path,
         guard: Guardrails,
         webhook: Webhook,
         max_upload_bytes: int = 20 * 1024 * 1024,
@@ -37,21 +40,25 @@ class TelegramService:
         self.webhook = webhook
         self.max_upload_bytes = max_upload_bytes
         self.me: User | None = None
+        self.client: TelegramClient | None = None
+        self._api_id = api_id
+        self._api_hash = api_hash
+        self._session_string = session_string.strip()
+        self._session_path = session_path
         self._stopping = False
         self._runner: asyncio.Task[None] | None = None
         self._handlers_ready = False
-        self.client = TelegramClient(
-            StringSession(session_string),
-            api_id,
-            api_hash,
-            connection_retries=5,
-            retry_delay=2,
-            auto_reconnect=True,
-        )
+        self._resume = asyncio.Event()
+        if self._session_string:
+            self._resume.set()
 
     @property
     def is_connected(self) -> bool:
-        return self.client.is_connected() and self.me is not None
+        return self.client is not None and self.client.is_connected() and self.me is not None
+
+    @property
+    def has_session(self) -> bool:
+        return bool(self._session_string)
 
     async def start(self) -> None:
         self._stopping = False
@@ -59,7 +66,8 @@ class TelegramService:
 
     async def stop(self) -> None:
         self._stopping = True
-        if self.client.is_connected():
+        self._resume.set()
+        if self.client is not None and self.client.is_connected():
             await self.client.disconnect()
         if self._runner is not None:
             self._runner.cancel()
@@ -68,9 +76,56 @@ class TelegramService:
             except asyncio.CancelledError:
                 pass
 
+    async def adopt_session(self, session_string: str) -> None:
+        """Replace the saved login and reconnect. The string stays on disk."""
+        cleaned = session_string.strip()
+        if not cleaned:
+            raise ValueError("empty session")
+        self._write_session(cleaned)
+        self._session_string = cleaned
+        self.me = None
+        self._handlers_ready = False
+        previous = self.client
+        self.client = None
+        if previous is not None and previous.is_connected():
+            await previous.disconnect()
+        self._resume.set()
+
+    async def clear_session(self) -> None:
+        """Log this server out of Telegram and forget the saved session."""
+        self._session_string = ""
+        self.me = None
+        self._handlers_ready = False
+        self._session_path.unlink(missing_ok=True)
+        previous = self.client
+        self.client = None
+        if previous is not None and previous.is_connected():
+            try:
+                await previous.log_out()
+            except Exception:
+                logger.warning("telegram logout failed", exc_info=True)
+                if previous.is_connected():
+                    await previous.disconnect()
+        self._resume.set()
+
     async def ensure_connected(self) -> None:
         if not self.is_connected:
-            raise TelegramNotConnected("Telegram is still connecting. Retry in a few seconds.")
+            raise TelegramNotConnected("Telegram is not logged in. Open the service homepage and scan the QR code.")
+
+    def _make_client(self, session_string: str) -> TelegramClient:
+        return TelegramClient(
+            StringSession(session_string),
+            self._api_id,
+            self._api_hash,
+            connection_retries=5,
+            retry_delay=2,
+            auto_reconnect=True,
+        )
+
+    def _write_session(self, session_string: str) -> None:
+        self._session_path.parent.mkdir(parents=True, exist_ok=True)
+        self._session_path.write_text(session_string + "\n", encoding="utf-8")
+        os.chmod(self._session_path, 0o600)
 
     async def resolve_chat(self, chat: str) -> Any:
         await self.ensure_connected()
@@ -131,18 +186,27 @@ class TelegramService:
     async def _run(self) -> None:
         delay = 1
         while not self._stopping:
+            session_string = self._session_string
+            if not session_string:
+                self._resume.clear()
+                if not self._session_string:
+                    await self._resume.wait()
+                continue
+            client = self._make_client(session_string)
+            self.client = client
             try:
-                await self.client.connect()
-                if not await self.client.is_user_authorized():
-                    logger.error("TG_SESSION_STRING is not authorized. Generate a new session locally.")
-                    await self.client.disconnect()
-                    await asyncio.sleep(60)
+                await client.connect()
+                if not await client.is_user_authorized():
+                    logger.error("Saved Telegram session is not authorized. Sign in again from the homepage.")
+                    await client.disconnect()
+                    await asyncio.sleep(30)
                     continue
-                self.me = await self.client.get_me()
+                self.me = await client.get_me()
+                self._handlers_ready = False
                 self._install_handlers()
                 logger.info("Telegram connected as id=%s", self.me.id)
                 delay = 1
-                await self.client.run_until_disconnected()
+                await client.run_until_disconnected()
             except asyncio.CancelledError:
                 raise
             except Exception:
