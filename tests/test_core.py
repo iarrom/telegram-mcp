@@ -802,6 +802,35 @@ class MediaTests(unittest.IsolatedAsyncioTestCase):
         webpage.media = type("MessageMediaWebPage", (), {})()
         self.assertIsNone(describe_media(webpage))
 
+    async def test_get_messages_paginates_through_entire_chat(self) -> None:
+        # Telethon yields newest first
+        all_msgs = [_media_message(message_id=i, kind=None, text=f"m{i}") for i in range(5, 0, -1)]
+        service = _FakeTelegram()
+        service.client = _MediaClient(all_msgs)
+
+        page1 = json.loads(await get_messages(service, "Ada", limit=2))
+        self.assertTrue(page1["ok"])
+        self.assertEqual([m["id"] for m in page1["messages"]], [4, 5])
+        self.assertTrue(page1["has_more"])
+        self.assertEqual(page1["next_before_id"], 4)
+
+        page2 = json.loads(await get_messages(service, "Ada", limit=2, before_id=page1["next_before_id"]))
+        self.assertEqual([m["id"] for m in page2["messages"]], [2, 3])
+        self.assertTrue(page2["has_more"])
+        self.assertEqual(page2["next_before_id"], 2)
+
+        page3 = json.loads(await get_messages(service, "Ada", limit=2, before_id=page2["next_before_id"]))
+        self.assertEqual([m["id"] for m in page3["messages"]], [1])
+        self.assertFalse(page3["has_more"])
+        self.assertIsNone(page3["next_before_id"])
+
+        filtered = json.loads(await get_messages(service, "Ada", limit=10, after_id=3))
+        self.assertEqual([m["id"] for m in filtered["messages"]], [4, 5])
+        self.assertFalse(filtered["has_more"])
+
+        bad = json.loads(await get_messages(service, "Ada", before_id=0))
+        self.assertFalse(bad["ok"])
+
     async def test_dialog_preview_marks_voice_and_video_notes(self) -> None:
         voice = _media_message(message_id=1, kind="voice", duration=12, text="")
         note = _media_message(message_id=2, kind="video_note", duration=25, text="")
@@ -1079,9 +1108,21 @@ class _MediaClient:
         self.requests: list[object] = []
         self.script: list[object] = []
 
-    async def iter_messages(self, entity: object, limit: int | None = None, search: str | None = None):
+    async def iter_messages(
+        self,
+        entity: object,
+        limit: int | None = None,
+        search: str | None = None,
+        offset_id: int = 0,
+        min_id: int = 0,
+    ):
         del entity, search
-        bounded = self.messages if limit is None else self.messages[:limit]
+        filtered = [
+            m
+            for m in self.messages
+            if (not offset_id or m.id < offset_id) and (not min_id or m.id > min_id)
+        ]
+        bounded = filtered if limit is None else filtered[:limit]
         for message in bounded:
             yield message
 

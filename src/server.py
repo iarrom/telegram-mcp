@@ -139,22 +139,49 @@ def _register_tools(
     public_base_url: str,
 ) -> None:
     @server.tool(name="list_dialogs")
-    async def list_dialogs(limit: int = 30, unread_only: bool = False) -> str:
-        """List private chats, groups, and channels on the connected account.
+    async def list_dialogs(
+        limit: int = 30,
+        unread_only: bool = False,
+        query: str | None = None,
+        offset: int = 0,
+    ) -> str:
+        """List or search private chats, groups, and channels on the connected account.
 
-        limit: how many dialogs to return, from 1 to 100.
+        limit: how many dialogs to return per call, from 1 to 100.
         unread_only: when true, keep only dialogs with unread messages.
+        query: optional case-insensitive filter by chat title or username across all dialogs.
+        offset: number of matching dialogs to skip; pass next_offset while has_more is true to paginate.
         """
-        return await telegram_tools.list_dialogs(service, limit=limit, unread_only=unread_only)
+        return await telegram_tools.list_dialogs(
+            service,
+            limit=limit,
+            unread_only=unread_only,
+            query=query,
+            offset=offset,
+        )
 
     @server.tool(name="get_messages")
-    async def get_messages(chat: str, limit: int = 20) -> str:
-        """Read recent messages from one private chat, group, or channel.
+    async def get_messages(
+        chat: str,
+        limit: int = 20,
+        before_id: int | None = None,
+        after_id: int | None = None,
+    ) -> str:
+        """Read messages from one private chat, group, or channel, with pagination for full history.
 
         chat: username, phone, dialog title, numeric id, or "saved" for Saved Messages.
-        limit: how many messages to return, from 1 to 50. Oldest of the batch is first.
+        limit: how many messages to return per call, from 1 to 200. Oldest of the batch is first.
+        before_id: optional message id; return only messages older than this id.
+        after_id: optional message id; return only messages newer than this id.
+        To read an entire chat, call repeatedly passing before_id=next_before_id while has_more is true.
         """
-        return await telegram_tools.get_messages(service, chat=chat, limit=limit)
+        return await telegram_tools.get_messages(
+            service,
+            chat=chat,
+            limit=limit,
+            before_id=before_id,
+            after_id=after_id,
+        )
 
     @server.tool(name="search_messages")
     async def search_messages(query: str, chat: str | None = None, limit: int = 20) -> str:

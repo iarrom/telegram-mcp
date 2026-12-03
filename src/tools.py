@@ -68,15 +68,37 @@ def _limit(value: int, default: int, upper: int) -> int:
     return min(value, upper)
 
 
-async def list_dialogs(tg: TelegramService, limit: int = 30, unread_only: bool = False) -> str:
+async def list_dialogs(
+    tg: TelegramService,
+    limit: int = 30,
+    unread_only: bool = False,
+    query: str | None = None,
+    offset: int = 0,
+) -> str:
     async def action() -> str:
         await tg.ensure_connected()
+        if offset < 0:
+            raise LookupError("offset must be non-negative")
         bounded = _limit(limit, 30, 100)
+        needle = (query or "").strip().casefold()
         dialogs: list[dict[str, Any]] = []
-        scan_cap = bounded if not unread_only else 500
+        matched = 0
+        has_more = False
+        scan_cap = None if (unread_only or needle or offset > 0) else bounded + 1
         async for dialog in tg.client.iter_dialogs(limit=scan_cap):
             if unread_only and dialog.unread_count <= 0:
                 continue
+            described = tg.describe_entity(dialog.entity)
+            if needle:
+                haystack = f"{described.get('title') or ''} {described.get('username') or ''}".casefold()
+                if needle not in haystack:
+                    continue
+            matched += 1
+            if matched <= offset:
+                continue
+            if len(dialogs) >= bounded:
+                has_more = True
+                break
             preview = ""
             if dialog.message is not None and dialog.message.message:
                 preview = " ".join(dialog.message.message.split())[:180]
@@ -84,7 +106,6 @@ async def list_dialogs(tg: TelegramService, limit: int = 30, unread_only: bool =
                 described_media = describe_media(dialog.message)
                 if described_media is not None:
                     preview = media_marker(described_media)
-            described = tg.describe_entity(dialog.entity)
             dialogs.append(
                 {
                     **described,
@@ -93,22 +114,52 @@ async def list_dialogs(tg: TelegramService, limit: int = 30, unread_only: bool =
                     "last_message": preview,
                 }
             )
-            if len(dialogs) >= bounded:
-                break
-        return ok({"dialogs": dialogs})
+        return ok(
+            {
+                "dialogs": dialogs,
+                "has_more": has_more,
+                "next_offset": offset + len(dialogs) if has_more else None,
+            }
+        )
 
     return await run(tg, action())
 
 
-async def get_messages(tg: TelegramService, chat: str, limit: int = 20) -> str:
+async def get_messages(
+    tg: TelegramService,
+    chat: str,
+    limit: int = 20,
+    before_id: int | None = None,
+    after_id: int | None = None,
+) -> str:
     async def action() -> str:
+        if before_id is not None and before_id <= 0:
+            raise LookupError("before_id must be positive")
+        if after_id is not None and after_id <= 0:
+            raise LookupError("after_id must be positive")
         entity = await tg.resolve_chat(chat)
-        bounded = _limit(limit, 20, 50)
+        bounded = _limit(limit, 20, 200)
+        kwargs: dict[str, Any] = {"limit": bounded + 1}
+        if before_id is not None:
+            kwargs["offset_id"] = before_id
+        if after_id is not None:
+            kwargs["min_id"] = after_id
         messages = []
-        async for message in tg.client.iter_messages(entity, limit=bounded):
+        async for message in tg.client.iter_messages(entity, **kwargs):
             messages.append(_message_dict(message))
+        has_more = len(messages) > bounded
+        if has_more:
+            messages = messages[:bounded]
         messages.reverse()
-        return ok({"chat": tg.describe_entity(entity), "messages": messages})
+        next_before_id = messages[0]["id"] if has_more and messages else None
+        return ok(
+            {
+                "chat": tg.describe_entity(entity),
+                "messages": messages,
+                "has_more": has_more,
+                "next_before_id": next_before_id,
+            }
+        )
 
     return await run(tg, action())
 
