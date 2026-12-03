@@ -13,6 +13,7 @@ from telethon.sessions import StringSession
 from telethon.tl.types import Channel, Chat, User
 
 from src.guardrails import Guardrails
+from src.media import describe_media
 from src.webhook import Webhook
 
 logger = logging.getLogger(__name__)
@@ -35,10 +36,12 @@ class TelegramService:
         guard: Guardrails,
         webhook: Webhook,
         max_upload_bytes: int = 20 * 1024 * 1024,
+        max_download_bytes: int = 20 * 1024 * 1024,
     ) -> None:
         self.guard = guard
         self.webhook = webhook
         self.max_upload_bytes = max_upload_bytes
+        self.max_download_bytes = max_download_bytes
         self.me: User | None = None
         self.client: TelegramClient | None = None
         self._api_id = api_id
@@ -264,6 +267,7 @@ class TelegramService:
             "truncated": len(text) > 2000,
             "date": message.date.isoformat() if message.date else None,
             "has_media": message.media is not None,
+            "media": describe_media(message),
             "is_private": event.is_private,
             "is_group": event.is_group,
         }

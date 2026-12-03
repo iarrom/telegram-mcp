@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import tempfile
@@ -11,15 +12,27 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import uvicorn
 
 from src.auth import StaticTokenVerifier
 from src.config import Settings, load_dotenv, read_saved_session
 from src.guardrails import Guardrails, PausedError, RateLimitError
+from src.media import MediaStore, describe_media
 from src.server import build_app
 from src.setup_login import qr_svg
-from src.tools import check_update, list_dialogs, send_file, send_message, set_auto_update, update_server
+from src.tools import (
+    check_update,
+    get_media,
+    get_messages,
+    list_dialogs,
+    send_file,
+    send_message,
+    set_auto_update,
+    transcribe_message,
+    update_server,
+)
 from src.updater import Updater
 from src.version import __version__, is_newer, parse_version
 from src.webhook import Webhook
@@ -140,6 +153,7 @@ class ConfigTests(unittest.TestCase):
                 "RAILWAY_ENVIRONMENT_ID": "env",
                 "UPDATE_WEBHOOK_URL": "http://watchtower:8080/v1/update",
                 "UPDATE_WEBHOOK_TOKEN": "hook",
+                "MAX_DOWNLOAD_BYTES": "1048576",
             }
             previous = {key: os.environ.get(key) for key in keys}
             os.environ.update(keys)
@@ -159,6 +173,29 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(settings.railway_environment_id, "env")
         self.assertEqual(settings.update_webhook_url, "http://watchtower:8080/v1/update")
         self.assertEqual(settings.update_webhook_token, "hook")
+        self.assertEqual(settings.max_download_bytes, 1048576)
+
+    def test_railway_domain_is_the_public_url_when_none_is_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            keys = {
+                "TG_API_ID": "1",
+                "TG_API_HASH": "hash",
+                "MCP_AUTH_TOKEN": "test-token-12345678",
+                "DATA_DIR": folder,
+                "PUBLIC_BASE_URL": "",
+                "RAILWAY_PUBLIC_DOMAIN": "telegram-mcp.up.railway.app",
+            }
+            previous = {key: os.environ.get(key) for key in keys}
+            os.environ.update(keys)
+            try:
+                settings = Settings.from_env()
+            finally:
+                for key, value in previous.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+        self.assertEqual(settings.public_base_url, "https://telegram-mcp.up.railway.app")
 
 
 class QrTests(unittest.TestCase):
@@ -245,6 +282,8 @@ class HttpTests(unittest.TestCase):
                 "check_update",
                 "update_server",
                 "set_auto_update",
+                "get_media",
+                "transcribe_message",
             ):
                 self.assertIn(name, listed)
         finally:
@@ -707,6 +746,252 @@ def _release_fetch(method: str, url: str, headers: dict[str, str], body: bytes |
     return _github_response(url)
 
 
+class MediaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_messages_describe_voice_video_notes_audio_and_photos(self) -> None:
+        voice = _media_message(message_id=1, kind="voice", duration=12, size=1200, mime="audio/ogg", text="")
+        video_note = _media_message(
+            message_id=2,
+            kind="video_note",
+            duration=25.4,
+            size=50_000,
+            mime="video/mp4",
+            text="",
+            extra_kinds=("video",),
+        )
+        audio = _media_message(
+            message_id=3,
+            kind="audio",
+            duration=180,
+            size=3_000_000,
+            mime="audio/mpeg",
+            name="Song.mp3",
+            text="",
+        )
+        photo = _media_message(message_id=4, kind="photo", size=8000, mime="image/jpeg", text="")
+        plain = _media_message(message_id=5, kind=None, text="hello")
+        service = _FakeTelegram()
+        service.client = _MediaClient([voice, video_note, audio, photo, plain])
+
+        result = json.loads(await get_messages(service, "Ada", limit=10))
+        self.assertTrue(result["ok"])
+        by_id = {item["id"]: item for item in result["messages"]}
+
+        self.assertEqual(by_id[1]["media"]["kind"], "voice")
+        self.assertEqual(by_id[1]["media"]["duration"], 12)
+        self.assertEqual(by_id[1]["media"]["mime_type"], "audio/ogg")
+        self.assertEqual(by_id[1]["media"]["file_size"], 1200)
+        self.assertEqual(by_id[1]["media"]["filename"], "voice.ogg")
+        self.assertTrue(by_id[1]["has_media"])
+
+        self.assertEqual(by_id[2]["media"]["kind"], "video_note")
+        self.assertEqual(by_id[2]["media"]["duration"], 25)
+        self.assertEqual(by_id[2]["media"]["filename"], "video_note.mp4")
+
+        self.assertEqual(by_id[3]["media"]["kind"], "audio")
+        self.assertEqual(by_id[3]["media"]["filename"], "Song.mp3")
+        self.assertEqual(by_id[3]["media"]["duration"], 180)
+
+        self.assertEqual(by_id[4]["media"]["kind"], "photo")
+        self.assertEqual(by_id[4]["media"]["filename"], "photo.jpg")
+        self.assertIsNone(by_id[4]["media"]["duration"])
+
+        self.assertFalse(by_id[5]["has_media"])
+        self.assertIsNone(by_id[5]["media"])
+
+        webpage = _media_message(message_id=6, kind="photo", text="https://example.com")
+        webpage.media = type("MessageMediaWebPage", (), {})()
+        self.assertIsNone(describe_media(webpage))
+
+    async def test_dialog_preview_marks_voice_and_video_notes(self) -> None:
+        voice = _media_message(message_id=1, kind="voice", duration=12, text="")
+        note = _media_message(message_id=2, kind="video_note", duration=25, text="")
+        spoken = _media_message(message_id=3, kind="voice", duration=4, text="caption stays")
+        service = _FakeTelegram()
+        service.client = _DialogClient(
+            [
+                _Dialog(voice),
+                _Dialog(note),
+                _Dialog(spoken),
+            ]
+        )
+        result = json.loads(await list_dialogs(service, limit=10))
+        previews = [item["last_message"] for item in result["dialogs"]]
+        self.assertEqual(previews, ["[voice 12s]", "[video_note 25s]", "caption stays"])
+
+    async def test_get_media_returns_a_link_or_base64_and_rejects_oversized_files(self) -> None:
+        payload = b"voice-bytes"
+        voice = _media_message(message_id=7, kind="voice", duration=3, size=len(payload), mime="audio/ogg", data=payload)
+        huge = _media_message(message_id=8, kind="video_note", duration=40, size=30 * 1024 * 1024, mime="video/mp4")
+        unknown = _media_message(message_id=9, kind="voice", duration=1, size=None, mime="audio/ogg", data=b"12345")
+        plain = _media_message(message_id=10, kind=None, text="just text")
+        service = _FakeTelegram()
+        service.max_download_bytes = 20 * 1024 * 1024
+        client = _MediaClient([voice, huge, unknown, plain])
+        service.client = client
+        store = MediaStore(ttl_seconds=300)
+
+        linked = json.loads(await get_media(service, store, "https://tg.example", "Ada", 7))
+        self.assertTrue(linked["ok"])
+        self.assertEqual(linked["kind"], "voice")
+        self.assertEqual(linked["duration"], 3)
+        self.assertEqual(linked["expires_in"], 300)
+        self.assertTrue(linked["download_url"].startswith("https://tg.example/media/"))
+        self.assertEqual(client.downloads, 0)
+
+        encoded = json.loads(await get_media(service, store, "https://tg.example", "Ada", 7, format="base64"))
+        self.assertTrue(encoded["ok"])
+        self.assertEqual(base64.b64decode(encoded["data_base64"]), payload)
+        self.assertEqual(encoded["file_size"], len(payload))
+        self.assertNotIn("download_url", encoded)
+        self.assertEqual(client.downloads, 1)
+
+        too_big = json.loads(await get_media(service, store, "https://tg.example", "Ada", 8))
+        self.assertFalse(too_big["ok"])
+        self.assertIn("20 MB", too_big["error"])
+        self.assertEqual(client.downloads, 1)
+
+        missing = json.loads(await get_media(service, store, "https://tg.example", "Ada", 99))
+        self.assertFalse(missing["ok"])
+        self.assertIn("not found", missing["error"])
+
+        no_media = json.loads(await get_media(service, store, "https://tg.example", "Ada", 10))
+        self.assertFalse(no_media["ok"])
+        self.assertIn("no media", no_media["error"])
+
+        bad_format = json.loads(await get_media(service, store, "https://tg.example", "Ada", 7, format="file"))
+        self.assertFalse(bad_format["ok"])
+
+        from src import tools as telegram_tools
+
+        previous_limit = telegram_tools.MAX_BASE64_BYTES
+        telegram_tools.MAX_BASE64_BYTES = 4
+        try:
+            oversized = json.loads(
+                await get_media(service, store, "https://tg.example", "Ada", 9, format="base64")
+            )
+        finally:
+            telegram_tools.MAX_BASE64_BYTES = previous_limit
+        self.assertFalse(oversized["ok"])
+        self.assertIn("base64", oversized["error"])
+
+    async def test_transcribe_message_waits_reports_pending_and_explains_premium(self) -> None:
+        from telethon.errors import PremiumAccountRequiredError, RPCError
+
+        from src import tools as telegram_tools
+
+        voice = _media_message(message_id=7, kind="voice", duration=3, mime="audio/ogg", text="")
+        photo = _media_message(message_id=8, kind="photo", mime="image/jpeg", text="")
+        service = _FakeTelegram()
+        client = _MediaClient([voice, photo])
+        service.client = client
+        previous_delay = telegram_tools._TRANSCRIBE_DELAY
+        previous_attempts = telegram_tools._TRANSCRIBE_ATTEMPTS
+        telegram_tools._TRANSCRIBE_DELAY = 0
+        telegram_tools._TRANSCRIBE_ATTEMPTS = 3
+        try:
+            client.script = [
+                _Transcript(text="", pending=True, transcription_id=4),
+                _Transcript(text="привет", pending=False, transcription_id=4),
+            ]
+            ready = json.loads(await transcribe_message(service, "Ada", 7))
+            self.assertTrue(ready["ok"])
+            self.assertEqual(ready["text"], "привет")
+            self.assertFalse(ready["pending"])
+            self.assertEqual(ready["transcription_id"], 4)
+            self.assertEqual(ready["kind"], "voice")
+            self.assertEqual(len(client.requests), 2)
+            self.assertEqual(type(client.requests[0]).__name__, "TranscribeAudioRequest")
+            self.assertEqual(client.requests[0].msg_id, 7)
+
+            client.requests.clear()
+            client.script = [_Transcript(text="", pending=True, transcription_id=9)]
+            pending = json.loads(await transcribe_message(service, "Ada", 7))
+            self.assertTrue(pending["ok"])
+            self.assertTrue(pending["pending"])
+            self.assertEqual(pending["transcription_id"], 9)
+            self.assertEqual(len(client.requests), 3)
+
+            client.requests.clear()
+            client.script = [PremiumAccountRequiredError(None)]
+            premium = json.loads(await transcribe_message(service, "Ada", 7))
+            self.assertFalse(premium["ok"])
+            self.assertIn("get_media", premium["error"])
+            self.assertEqual(len(client.requests), 1)
+
+            client.requests.clear()
+            client.script = [RPCError(None, "TRANSCRIPTION_FAILED", 400)]
+            failed = json.loads(await transcribe_message(service, "Ada", 7))
+            self.assertFalse(failed["ok"])
+            self.assertIn("get_media", failed["error"])
+
+            client.requests.clear()
+            client.script = []
+            not_audio = json.loads(await transcribe_message(service, "Ada", 8))
+            self.assertFalse(not_audio["ok"])
+            self.assertIn("voice", not_audio["error"])
+            self.assertEqual(client.requests, [])
+        finally:
+            telegram_tools._TRANSCRIBE_DELAY = previous_delay
+            telegram_tools._TRANSCRIBE_ATTEMPTS = previous_attempts
+
+
+class MediaHttpTests(unittest.TestCase):
+    def test_media_link_downloads_until_it_expires(self) -> None:
+        payload = b"voice-bytes"
+        message = _media_message(
+            message_id=7,
+            kind="voice",
+            duration=3,
+            size=len(payload),
+            mime="audio/ogg",
+            data=payload,
+        )
+        service = _FakeTelegram()
+        service.max_download_bytes = 1024 * 1024
+        service.client = _MediaClient(message)
+        store = MediaStore(ttl_seconds=300)
+        with tempfile.TemporaryDirectory() as folder:
+            static_dir = Path(folder) / "static"
+            static_dir.mkdir()
+            (static_dir / "index.html").write_text("home", encoding="utf-8")
+            settings = _settings(public_base_url="http://127.0.0.1:9")
+            app = build_app(settings, service, static_dir=static_dir, media_store=store)
+            config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+            server = uvicorn.Server(config)
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            try:
+                _wait_until_started(server)
+                port = server.servers[0].sockets[0].getsockname()[1]
+                linked = json.loads(asyncio.run(get_media(service, store, settings.public_base_url, "Ada", 7)))
+                self.assertTrue(linked["ok"])
+                path = "/media/" + linked["download_url"].rstrip("/").split("/")[-1]
+
+                status, headers, body = _request_full(port, "GET", path)
+                self.assertEqual(status, 200)
+                self.assertEqual(body, payload)
+                self.assertEqual(headers["content-type"], "audio/ogg")
+                self.assertIn("no-store", headers["cache-control"])
+                self.assertIn("voice.ogg", headers["content-disposition"])
+
+                status, headers, body = _request_full(port, "GET", path)
+                self.assertEqual(status, 200)
+                self.assertEqual(body, payload)
+
+                token = path.rsplit("/", 1)[-1]
+                store._items[token].expires_at = 0
+                with self.assertRaises(urllib.error.HTTPError) as expired:
+                    _request(port, "GET", path)
+                self.assertEqual(expired.exception.code, 404)
+
+                with self.assertRaises(urllib.error.HTTPError) as missing:
+                    _request(port, "GET", "/media/missing-ticket")
+                self.assertEqual(missing.exception.code, 404)
+            finally:
+                server.should_exit = True
+                thread.join(timeout=5)
+
+
 class _FakeSetup:
     def __init__(self) -> None:
         self.reset_calls = 0
@@ -751,6 +1036,132 @@ class _FakeTelegram:
         return {"id": 1, "title": str(entity), "username": None, "kind": "private"}
 
 
+class _FileInfo:
+    def __init__(self, mime_type: str | None, duration: float | None, size: int | None, name: str | None) -> None:
+        self.mime_type = mime_type
+        self.duration = duration
+        self.size = size
+        self.name = name
+
+
+class _Transcript:
+    def __init__(self, text: str, pending: bool, transcription_id: int) -> None:
+        self.text = text
+        self.pending = pending
+        self.transcription_id = transcription_id
+
+
+class _Dialog:
+    def __init__(self, message: object) -> None:
+        self.message = message
+        self.entity = "Ada"
+        self.unread_count = 0
+        self.pinned = False
+        self.name = "Ada"
+
+
+class _DialogClient:
+    def __init__(self, dialogs: list[_Dialog]) -> None:
+        self._dialogs = dialogs
+
+    async def iter_dialogs(self, limit: int | None = None):
+        bounded = self._dialogs if limit is None else self._dialogs[:limit]
+        for dialog in bounded:
+            yield dialog
+
+
+class _MediaClient:
+    def __init__(self, messages: object) -> None:
+        items = messages if isinstance(messages, list) else [messages]
+        self.messages = list(items)
+        self.by_id = {message.id: message for message in self.messages}
+        self.downloads = 0
+        self.requests: list[object] = []
+        self.script: list[object] = []
+
+    async def iter_messages(self, entity: object, limit: int | None = None, search: str | None = None):
+        del entity, search
+        bounded = self.messages if limit is None else self.messages[:limit]
+        for message in bounded:
+            yield message
+
+    async def get_messages(self, entity: object, ids: int | None = None):
+        del entity
+        return self.by_id.get(ids)
+
+    async def download_media(self, message: object, file: object = None, progress_callback=None):
+        del file
+        self.downloads += 1
+        data = message.data
+        if progress_callback is not None:
+            progress_callback(len(data), len(data))
+        return data
+
+    async def get_input_entity(self, entity: object) -> object:
+        return entity
+
+    async def __call__(self, request: object) -> object:
+        self.requests.append(request)
+        if not self.script:
+            raise AssertionError("unexpected telegram call")
+        item = self.script[0]
+        if len(self.script) > 1:
+            self.script.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def _media_message(
+    *,
+    message_id: int,
+    kind: str | None,
+    duration: float | None = None,
+    size: int | None = 100,
+    mime: str | None = None,
+    name: str | None = None,
+    text: str = "",
+    data: bytes = b"bytes",
+    extra_kinds: tuple[str, ...] = (),
+) -> object:
+    flags = {attr: None for attr in ("voice", "video_note", "audio", "video", "photo", "sticker", "document")}
+    if kind:
+        flags[kind] = object()
+    for extra in extra_kinds:
+        flags[extra] = object()
+    return SimpleNamespace(
+        id=message_id,
+        date=None,
+        message=text,
+        out=False,
+        sender_id=5,
+        sender=None,
+        reply_to=None,
+        media=object() if kind else None,
+        file=_FileInfo(mime, duration, size, name) if kind else None,
+        data=data,
+        **flags,
+    )
+
+
+def _settings(public_base_url: str = "http://127.0.0.1:9") -> Settings:
+    return Settings(
+        api_id=1,
+        api_hash="hash",
+        session_string="session",
+        mcp_auth_token="test-token-12345678",
+        host="127.0.0.1",
+        port=9,
+        public_base_url=public_base_url,
+        webhook_url=None,
+        webhook_secret=None,
+        rate_limit_per_minute=12,
+        min_send_interval_seconds=0,
+        data_dir=Path("."),
+        update_check_interval_seconds=0,
+    )
+
+
 def _wait_until_started(server: uvicorn.Server) -> None:
     for _ in range(100):
         if server.started:
@@ -760,12 +1171,27 @@ def _wait_until_started(server: uvicorn.Server) -> None:
 
 
 def _request(port: int, method: str, path: str, body: bytes | None = None, token: str | None = None) -> str:
-    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    _status, _headers, payload = _request_full(port, method, path, body=body, token=token)
+    return payload.decode()
+
+
+def _request_full(
+    port: int,
+    method: str,
+    path: str,
+    body: bytes | None = None,
+    token: str | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    headers = {"Accept": "application/json, text/event-stream"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=body, headers=headers, method=method)
     with urllib.request.urlopen(request, timeout=5) as response:
-        return response.read().decode()
+        payload = response.read()
+        header_map = {key.lower(): value for key, value in response.headers.items()}
+        return response.status, header_map, payload
 
 
 if __name__ == "__main__":

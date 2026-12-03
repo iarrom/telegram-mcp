@@ -19,9 +19,10 @@ from src import tools as telegram_tools
 from src.auth import StaticTokenVerifier
 from src.config import Settings
 from src.guardrails import Guardrails
+from src.media import MediaStore, content_disposition
 from src.setup_http import register_setup_routes
 from src.setup_login import SetupLogin
-from src.tg_client import TelegramService
+from src.tg_client import TelegramNotConnected, TelegramService
 from src.updater import Updater
 from src.webhook import Webhook
 
@@ -32,6 +33,10 @@ INSTRUCTIONS = (
     "group, and channel the account can see, then send text, GIFs, files, and reactions as that person. "
     "Read the relevant chat before you write. Keep outgoing messages short and specific. "
     "Use chat ids returned by list_dialogs when you call another tool. "
+    "Voice messages and round video notes appear as media.kind voice or video_note, with duration and size. "
+    "Use transcribe_message for Telegram's transcript of a voice or video note. "
+    "Use get_media when you need the file: format url returns a short-lived download link, "
+    "and format base64 returns the bytes when the file is at most 4 MB. "
     "If a tool returns paused, flood wait, or rate limit, stop sending. "
     "The owner pauses sending by writing /stop to Saved Messages and resumes with /start. "
     "Use check_update to compare this server with the latest GitHub release, update_server to install it, "
@@ -45,8 +50,10 @@ def build_server(
     setup: SetupLogin | None = None,
     static_dir: Path | None = None,
     updater: Updater | None = None,
+    media_store: MediaStore | None = None,
 ) -> MCPServer:
     updater = updater or Updater.from_settings(settings)
+    media_store = media_store or MediaStore()
 
     @asynccontextmanager
     async def lifespan(_: MCPServer) -> AsyncIterator[dict[str, object]]:
@@ -71,8 +78,8 @@ def build_server(
             validate_token_resource=False,
         ),
     )
-    _register_tools(server, service, updater)
-    _register_routes(server, service, settings, setup, static_dir, updater, verifier)
+    _register_tools(server, service, updater, media_store, settings.public_base_url)
+    _register_routes(server, service, settings, setup, static_dir, updater, verifier, media_store)
     return server
 
 
@@ -82,8 +89,9 @@ def build_app(
     setup: SetupLogin | None = None,
     static_dir: Path | None = None,
     updater: Updater | None = None,
+    media_store: MediaStore | None = None,
 ):
-    server = build_server(settings, service, setup, static_dir, updater)
+    server = build_server(settings, service, setup, static_dir, updater, media_store)
     # host 0.0.0.0 keeps DNS-rebinding protection off so a public Railway host is accepted.
     # The bearer token is what protects /mcp. /health stays public for the platform probe.
     app = server.streamable_http_app(
@@ -123,7 +131,13 @@ class SecurityHeaders:
         await self.app(scope, receive, send_with_headers)
 
 
-def _register_tools(server: MCPServer, service: TelegramService, updater: Updater) -> None:
+def _register_tools(
+    server: MCPServer,
+    service: TelegramService,
+    updater: Updater,
+    media_store: MediaStore,
+    public_base_url: str,
+) -> None:
     @server.tool(name="list_dialogs")
     async def list_dialogs(limit: int = 30, unread_only: bool = False) -> str:
         """List private chats, groups, and channels on the connected account.
@@ -191,6 +205,37 @@ def _register_tools(server: MCPServer, service: TelegramService, updater: Update
         """
         return await telegram_tools.react_to_message(service, chat=chat, message_id=message_id, emoji=emoji)
 
+    @server.tool(name="get_media")
+    async def get_media(chat: str, message_id: int, format: str = "url") -> str:
+        """Download media from a message so you can transcribe or inspect it.
+
+        Works for voice messages, round video notes, audio, video, photos, and documents.
+        chat: username, phone, dialog title, numeric id, or "saved".
+        message_id: id from get_messages or search_messages.
+        format: "url" returns a short-lived download link that needs no bearer token.
+        "base64" returns the file itself when it is at most 4 MB. Prefer url for video notes.
+        """
+        return await telegram_tools.get_media(
+            service,
+            media_store,
+            public_base_url,
+            chat=chat,
+            message_id=message_id,
+            format=format,
+        )
+
+    @server.tool(name="transcribe_message")
+    async def transcribe_message(chat: str, message_id: int) -> str:
+        """Transcribe a voice message or round video note with Telegram.
+
+        chat: username, phone, dialog title, numeric id, or "saved".
+        message_id: id from get_messages or search_messages.
+        Returns text when the transcript is ready. pending is true when Telegram is still
+        working; call again with the same message. If this account cannot transcribe,
+        download the file with get_media and transcribe it yourself.
+        """
+        return await telegram_tools.transcribe_message(service, chat=chat, message_id=message_id)
+
     @server.tool(name="mark_as_read")
     async def mark_as_read(chat: str) -> str:
         """Mark a chat as read on the connected account.
@@ -235,7 +280,30 @@ def _register_routes(
     static_dir: Path | None,
     updater: Updater,
     verifier: StaticTokenVerifier,
+    media_store: MediaStore,
 ) -> None:
+    @server.custom_route("/media/{ticket}", methods=["GET"])
+    async def media_download(request: Request) -> Response:
+        token = request.path_params.get("ticket", "")
+        try:
+            data, item = await telegram_tools.read_media_ticket(service, media_store, token)
+        except LookupError as exc:
+            status = 413 if "larger than" in str(exc) else 404
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=status)
+        except TelegramNotConnected as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+        except Exception as exc:
+            logger.exception("media download failed")
+            return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=502)
+        return Response(
+            content=data,
+            media_type=item.mime_type or "application/octet-stream",
+            headers={
+                "Content-Disposition": content_disposition(item.filename),
+                "Cache-Control": "no-store",
+            },
+        )
+
     if static_dir is None:
 
         @server.custom_route("/", methods=["GET"])
@@ -282,6 +350,7 @@ def main() -> None:
         ),
         webhook=Webhook(settings.webhook_url, settings.webhook_secret),
         max_upload_bytes=settings.max_upload_bytes,
+        max_download_bytes=settings.max_download_bytes,
     )
     setup = SetupLogin(service, settings.api_id, settings.api_hash)
     app = build_app(settings, service, setup, _static_dir())

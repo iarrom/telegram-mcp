@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import mimetypes
@@ -14,17 +15,26 @@ from io import BytesIO
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from telethon.errors import FloodWaitError, PeerFloodError, SlowModeWaitError
-from telethon.tl.functions.messages import SendReactionRequest
+from telethon.errors import FloodWaitError, PeerFloodError, PremiumAccountRequiredError, RPCError, SlowModeWaitError
+from telethon.tl.functions.messages import SendReactionRequest, TranscribeAudioRequest
 from telethon.tl.types import ReactionEmoji
 
 from src.guardrails import PausedError, RateLimitError
+from src.media import MediaStore, MediaTicket, describe_media, media_marker
 from src.tg_client import TelegramNotConnected, TelegramService
 from src.updater import Updater, info_payload
 
 logger = logging.getLogger(__name__)
 
 MAX_TEXT = 4096
+MAX_BASE64_BYTES = 4 * 1024 * 1024
+_TRANSCRIBE_ATTEMPTS = 5
+_TRANSCRIBE_DELAY = 2.0
+_TRANSCRIBE_UNAVAILABLE = (
+    "Telegram could not transcribe this voice or video note "
+    "(Premium or a remaining free transcription may be required). "
+    "Use get_media to download it and transcribe it elsewhere."
+)
 
 
 def ok(payload: dict[str, Any]) -> str:
@@ -70,6 +80,10 @@ async def list_dialogs(tg: TelegramService, limit: int = 30, unread_only: bool =
             preview = ""
             if dialog.message is not None and dialog.message.message:
                 preview = " ".join(dialog.message.message.split())[:180]
+            elif dialog.message is not None:
+                described_media = describe_media(dialog.message)
+                if described_media is not None:
+                    preview = media_marker(described_media)
             described = tg.describe_entity(dialog.entity)
             dialogs.append(
                 {
@@ -192,6 +206,98 @@ async def react_to_message(tg: TelegramService, chat: str, message_id: int, emoj
     return await run(tg, action())
 
 
+async def get_media(
+    tg: TelegramService,
+    store: MediaStore,
+    public_base_url: str,
+    chat: str,
+    message_id: int,
+    format: str = "url",
+) -> str:
+    async def action() -> str:
+        if message_id <= 0:
+            raise LookupError("message_id must be positive")
+        chosen = (format or "url").strip().lower()
+        if chosen not in {"url", "base64"}:
+            raise LookupError("format must be url or base64")
+        entity = await tg.resolve_chat(chat)
+        message = await _load_message(tg, entity, message_id)
+        media = describe_media(message)
+        if media is None:
+            raise LookupError("message has no media")
+        limit = _download_limit(tg)
+        size = media.get("file_size")
+        if isinstance(size, int) and size > limit:
+            raise LookupError(f"file is larger than {_size_label(limit)}")
+        if chosen == "base64" and isinstance(size, int) and size > MAX_BASE64_BYTES:
+            raise LookupError(f"file is larger than {_size_label(MAX_BASE64_BYTES)} for base64; use format url")
+        payload: dict[str, Any] = {
+            "chat": tg.describe_entity(entity),
+            "message_id": message_id,
+            "kind": media["kind"],
+            "mime_type": media["mime_type"],
+            "filename": media["filename"],
+            "file_size": size,
+            "duration": media["duration"],
+        }
+        if chosen == "url":
+            ticket = store.issue(
+                chat=chat,
+                chat_id=_entity_id(entity),
+                message_id=message_id,
+                mime_type=media["mime_type"],
+                filename=media["filename"],
+                file_size=size if isinstance(size, int) else None,
+                kind=media["kind"],
+                duration=media["duration"] if isinstance(media["duration"], int) else None,
+            )
+            payload["download_url"] = f"{public_base_url.rstrip('/')}/media/{ticket.token}"
+            payload["expires_in"] = store.ttl_seconds
+            return ok(payload)
+
+        data = await _download_for_base64(tg, message, limit)
+        payload["file_size"] = len(data)
+        payload["data_base64"] = base64.b64encode(data).decode("ascii")
+        return ok(payload)
+
+    return await run(tg, action())
+
+
+async def transcribe_message(tg: TelegramService, chat: str, message_id: int) -> str:
+    async def action() -> str:
+        if message_id <= 0:
+            raise LookupError("message_id must be positive")
+        entity = await tg.resolve_chat(chat)
+        message = await _load_message(tg, entity, message_id)
+        media = describe_media(message)
+        if media is None or media["kind"] not in {"voice", "video_note"}:
+            raise LookupError("transcription supports voice messages and video notes only")
+        transcribed = await _await_transcript(tg, entity, message_id)
+        pending = bool(getattr(transcribed, "pending", False))
+        return ok(
+            {
+                "chat": tg.describe_entity(entity),
+                "message_id": message_id,
+                "kind": media["kind"],
+                "text": getattr(transcribed, "text", "") or "",
+                "pending": pending,
+                "transcription_id": getattr(transcribed, "transcription_id", None),
+            }
+        )
+
+    return await run(tg, action())
+
+
+async def read_media_ticket(tg: TelegramService, store: MediaStore, token: str) -> tuple[bytes, MediaTicket]:
+    item = store.get(token)
+    if item is None:
+        raise LookupError("media link expired or not found")
+    entity = await tg.resolve_chat(item.chat)
+    message = await _load_message(tg, entity, item.message_id)
+    data = await _download_limited(tg, message, _download_limit(tg))
+    return data, item
+
+
 async def mark_as_read(tg: TelegramService, chat: str) -> str:
     async def action() -> str:
         entity = await tg.resolve_chat(chat)
@@ -214,7 +320,8 @@ def _message_dict(message: Any) -> dict[str, Any]:
         "sender_id": message.sender_id,
         "sender_name": _name(sender),
         "reply_to": getattr(getattr(message, "reply_to", None), "reply_to_msg_id", None),
-        "has_media": message.media is not None,
+        "has_media": getattr(message, "media", None) is not None,
+        "media": describe_media(message),
     }
 
 
@@ -226,6 +333,86 @@ def _name(sender: Any) -> str | None:
     if first or last:
         return " ".join(part for part in (first, last) if part)
     return getattr(sender, "title", None) or getattr(sender, "username", None)
+
+
+async def _load_message(tg: TelegramService, entity: Any, message_id: int) -> Any:
+    message = await tg.client.get_messages(entity, ids=message_id)
+    if isinstance(message, list):
+        message = message[0] if message else None
+    if message is None:
+        raise LookupError("message not found")
+    return message
+
+
+async def _await_transcript(tg: TelegramService, entity: Any, message_id: int) -> Any:
+    import asyncio
+
+    peer = await tg.client.get_input_entity(entity)
+    last: Any = None
+    for attempt in range(_TRANSCRIBE_ATTEMPTS):
+        try:
+            last = await tg.client(TranscribeAudioRequest(peer=peer, msg_id=message_id))
+        except PremiumAccountRequiredError as exc:
+            raise LookupError(_TRANSCRIBE_UNAVAILABLE) from exc
+        except RPCError as exc:
+            code = (getattr(exc, "message", None) or "").upper()
+            if code in {"PREMIUM_ACCOUNT_REQUIRED", "TRANSCRIPTION_FAILED"}:
+                raise LookupError(_TRANSCRIBE_UNAVAILABLE) from exc
+            raise
+        if not getattr(last, "pending", False):
+            return last
+        if attempt + 1 < _TRANSCRIBE_ATTEMPTS:
+            await asyncio.sleep(_TRANSCRIBE_DELAY)
+    return last
+
+
+async def _download_for_base64(tg: TelegramService, message: Any, download_limit: int) -> bytes:
+    limit = min(download_limit, MAX_BASE64_BYTES)
+    try:
+        return await _download_limited(tg, message, limit)
+    except LookupError as exc:
+        if "larger than" in str(exc):
+            raise LookupError(f"file is larger than {_size_label(limit)} for base64; use format url") from exc
+        raise
+
+
+async def _download_limited(tg: TelegramService, message: Any, limit: int) -> bytes:
+    def on_progress(received: int, total: int | None) -> None:
+        if (total is not None and total > limit) or received > limit:
+            raise LookupError(f"file is larger than {_size_label(limit)}")
+
+    try:
+        data = await tg.client.download_media(message, file=bytes, progress_callback=on_progress)
+    except LookupError:
+        raise
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise LookupError("could not download media")
+    if len(data) > limit:
+        raise LookupError(f"file is larger than {_size_label(limit)}")
+    return bytes(data)
+
+
+def _download_limit(tg: TelegramService) -> int:
+    raw = getattr(tg, "max_download_bytes", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return 20 * 1024 * 1024
+
+
+def _size_label(limit: int) -> str:
+    megabyte = 1024 * 1024
+    if limit >= megabyte and limit % megabyte == 0:
+        return f"{limit // megabyte} MB"
+    return f"{limit} bytes"
+
+
+def _entity_id(entity: Any) -> int | None:
+    if isinstance(entity, int) and not isinstance(entity, bool):
+        return entity
+    value = getattr(entity, "id", None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
 
 
 async def _pause_for_typing(text: str) -> None:

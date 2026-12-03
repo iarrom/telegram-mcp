@@ -54,6 +54,7 @@ class Settings:
     min_send_interval_seconds: float
     data_dir: Path
     max_upload_bytes: int = 20 * 1024 * 1024
+    max_download_bytes: int = 20 * 1024 * 1024
     update_repo: str = "iarrom/telegram-mcp"
     update_check_interval_seconds: int = 3600
     auto_update: bool = False
@@ -82,7 +83,7 @@ class Settings:
             raise SystemExit("TG_API_ID must be an integer from my.telegram.org") from exc
 
         port = int(os.environ.get("PORT") or os.environ.get("MCP_PORT") or "8080")
-        public_base_url = (os.environ.get("PUBLIC_BASE_URL") or f"http://127.0.0.1:{port}").strip().rstrip("/")
+        public_base_url = _public_base_url(port)
         webhook_url = os.environ.get("WEBHOOK_URL", "").strip() or None
         webhook_secret = os.environ.get("WEBHOOK_SECRET", "").strip() or None
         rate_limit = int(os.environ.get("RATE_LIMIT_PER_MINUTE") or "12")
@@ -90,6 +91,7 @@ class Settings:
         update_repo = os.environ.get("UPDATE_REPO", "").strip() or "iarrom/telegram-mcp"
         update_interval = int(os.environ.get("UPDATE_CHECK_INTERVAL_SECONDS") or "3600")
         auto_update = os.environ.get("AUTO_UPDATE", "").strip().lower() in {"1", "true", "yes", "on"}
+        max_download_bytes = _positive_int("MAX_DOWNLOAD_BYTES", 20 * 1024 * 1024)
 
         return cls(
             api_id=api_id,
@@ -104,6 +106,7 @@ class Settings:
             rate_limit_per_minute=max(1, rate_limit),
             min_send_interval_seconds=max(0.0, min_interval),
             data_dir=data_dir,
+            max_download_bytes=max_download_bytes,
             update_repo=update_repo,
             update_check_interval_seconds=max(0, update_interval),
             auto_update=auto_update,
@@ -117,3 +120,29 @@ class Settings:
 
 def _optional(name: str) -> str | None:
     return os.environ.get(name, "").strip() or None
+
+
+def _public_base_url(port: int) -> str:
+    """Address this server is reachable at. Railway already provides its own domain."""
+    explicit = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip().strip("/")
+    if railway_domain.startswith(("http://", "https://")):
+        return railway_domain.rstrip("/")
+    if railway_domain:
+        return f"https://{railway_domain}"
+    return f"http://127.0.0.1:{port}"
+
+
+def _positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise SystemExit(f"{name} must be an integer") from exc
+    if value <= 0:
+        raise SystemExit(f"{name} must be positive")
+    return value
