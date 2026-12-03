@@ -4,7 +4,7 @@
 
 Один деплой — один аккаунт. Друг поднимает свою копию и входит по QR-коду в браузере. Python на своём компьютере ставить не нужно.
 
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template?template=https://github.com/iarrom/telegram-mcp)
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/fpdDt4)
 
 ## Что умеет
 
